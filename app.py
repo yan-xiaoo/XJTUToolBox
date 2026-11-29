@@ -19,7 +19,7 @@ with contextlib.redirect_stdout(None):
     from app.ctrl_c import install_ctrl_c_handler
     from app.utils import accounts, cfg, logger
     from app.utils.single_app import SingleApplication
-    from app.utils.linux_compat import apply_linux_env_patches
+    from app.utils.linux_compat import apply_linux_env_patches, apply_wayland_menu_tooltip_patch
 
 # Linux 原生体验与打包兼容性修正层
 apply_linux_env_patches()
@@ -90,6 +90,7 @@ if __name__ == '__main__':
         from packaging.version import Version
         cfg.version = Version(str(NSBundle.mainBundle().objectForInfoDictionaryKey_('CFBundleShortVersionString')))
 
+    apply_wayland_menu_tooltip_patch(app.platformName())
     window = MainWindow()
     ctrl_c_controller = install_ctrl_c_handler(app)
 
