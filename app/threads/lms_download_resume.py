@@ -9,16 +9,27 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
 from unicodedata import normalize
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 _OWNER = b"XJTUToolBox LMS partial download v1\n"
+_ATTACHMENT_SIGNING_PARAMETERS = {
+    "signature": {"signature", "expires", "ossaccesskeyid", "awsaccesskeyid", "security-token"},
+    "x-amz-signature": {
+        "x-amz-signature", "x-amz-algorithm", "x-amz-credential", "x-amz-date",
+        "x-amz-expires", "x-amz-security-token", "x-amz-signedheaders",
+    },
+    "x-oss-signature": {
+        "x-oss-signature", "x-oss-signature-version", "x-oss-credential", "x-oss-date",
+        "x-oss-expires", "x-oss-security-token", "x-oss-additional-headers",
+    },
+}
 
 
 @dataclass(frozen=True)
 class DownloadCheckpoint:
     source: str
-    response_url: str
+    response_identity: str
     etag: str
     size: int
     offset: int
@@ -32,6 +43,20 @@ def download_identity(url: str, replay_file_key: str | None = None, account_id: 
     else:
         identity = (url,)
     return hashlib.sha256(json.dumps((account_id, identity)).encode("ascii")).hexdigest()
+
+
+def without_attachment_signature(url: str) -> str:
+    """保留对象地址和资源参数，仅移除已知的签名参数。"""
+    parts = urlsplit(url)
+    parameters = parts.query.split("&")
+    names = [unquote(parameter.partition("=")[0]).lower() for parameter in parameters]
+    for signature, signing_parameters in _ATTACHMENT_SIGNING_PARAMETERS.items():
+        if signature in names:
+            query = "&".join(
+                parameter for parameter, name in zip(parameters, names) if name not in signing_parameters
+            )
+            return parts._replace(query=query).geturl()
+    return url
 
 
 class PartialDownload:
@@ -61,13 +86,16 @@ class PartialDownload:
             if not stat.S_ISREG(metadata_info.st_mode):
                 return None
             raw = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None
+            raw["response_identity"] = raw.pop("response_url")
             checkpoint = DownloadCheckpoint(**raw)
             data_info = self.data_path.lstat()
-        except (FileNotFoundError, ValueError, TypeError):
+        except (FileNotFoundError, KeyError, ValueError, TypeError):
             return None
         if (
             checkpoint.source != self.source
-            or not isinstance(checkpoint.response_url, str)
+            or not isinstance(checkpoint.response_identity, str)
             or not isinstance(checkpoint.etag, str)
             or type(checkpoint.offset) is not int
             or type(checkpoint.size) is not int
@@ -126,14 +154,19 @@ class PartialDownload:
             return output
         return self.data_path.open("xb")
 
-    def record(self, checkpoint: DownloadCheckpoint) -> DownloadCheckpoint | None:
-        offset = self.data_path.stat().st_size
+    def record(self, checkpoint: DownloadCheckpoint, data: BinaryIO) -> DownloadCheckpoint | None:
+        offset = data.tell()
         if not 0 < offset < checkpoint.size:
             return None
+        data.flush()
+        os.fsync(data.fileno())
         saved = replace(checkpoint, offset=offset)
+        metadata = asdict(saved)
+        # 保持 v1 的磁盘字段名，已有的下载检查点仍可读取。
+        metadata["response_url"] = metadata.pop("response_identity")
         self.metadata_temp.unlink(missing_ok=True)
         with self.metadata_temp.open("x", encoding="utf-8") as output:
-            json.dump(asdict(saved), output)
+            json.dump(metadata, output)
             output.flush()
             os.fsync(output.fileno())
         os.replace(self.metadata_temp, self.metadata_path)

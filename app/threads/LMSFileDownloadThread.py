@@ -2,17 +2,25 @@ import os
 import re
 from contextlib import closing, suppress
 from pathlib import Path
+from time import monotonic
+from typing import Callable
+from urllib.parse import urlsplit
 
 from PyQt5.QtCore import QIODevice, QLockFile, QSaveFile
-from requests.exceptions import ChunkedEncodingError, ConnectionError, HTTPError, RequestException, Timeout
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import ChunkedEncodingError, HTTPError, RequestException, Timeout
 
 from ..components.ProgressInfoBar import ProgressBarThread
 from ..sub_interfaces.lms.common import format_size
-from .lms_download_resume import DownloadCheckpoint, PartialDownload, download_identity
+from .lms_download_resume import DownloadCheckpoint, PartialDownload, download_identity, without_attachment_signature
 
 
 _STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"')
 _CONTENT_RANGE = re.compile(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", re.IGNORECASE)
+_ATTACHMENT_BLOB = re.compile(r"/api/uploads/[0-9]+/blob/?$")
+_DOWNLOAD_TIMEOUT = (10, 20)  # 连接超时、读取空闲超时，单位为秒。
+_CHECKPOINT_INTERVAL = 8 * 1024 * 1024
+_PROGRESS_INTERVAL = 0.1
 
 
 class _DownloadCanceledError(Exception):
@@ -23,7 +31,7 @@ class _IncompleteDownload(OSError):
     """服务器在返回剩余字节前结束了传输。"""
 
 
-_INTERRUPTED = (ChunkedEncodingError, ConnectionError, Timeout, _IncompleteDownload)
+_INTERRUPTED = (ChunkedEncodingError, RequestsConnectionError, Timeout, _IncompleteDownload)
 
 
 def _identity_encoding(response):
@@ -50,6 +58,7 @@ class LMSFileDownloadThread(ProgressBarThread):
         self.file_label = file_label
         self.replay_file_key = replay_file_key
         self.account_id = account_id
+        self._next_progress_update = 0.0
 
     def run(self):
         try:
@@ -102,7 +111,9 @@ class LMSFileDownloadThread(ProgressBarThread):
                     "Range": f"bytes={checkpoint.offset}-",
                     "If-Range": checkpoint.etag,
                 }
-                with closing(self.session.get(self.url, headers=resume_headers, stream=True, timeout=60)) as response:
+                with closing(self.session.get(
+                    self.url, headers=resume_headers, stream=True, timeout=_DOWNLOAD_TIMEOUT,
+                )) as response:
                     self._check_canceled()
                     if response.status_code == 206:
                         stop = self._range_stop(response, checkpoint)
@@ -118,7 +129,9 @@ class LMSFileDownloadThread(ProgressBarThread):
                 break
 
             self._check_canceled()
-            with closing(self.session.get(self.url, headers=headers, stream=True, timeout=60)) as response:
+            with closing(self.session.get(
+                self.url, headers=headers, stream=True, timeout=_DOWNLOAD_TIMEOUT,
+            )) as response:
                 self._check_canceled()
                 self._download_full(response, destination, partial, checkpoint)
         except Exception:
@@ -128,14 +141,21 @@ class LMSFileDownloadThread(ProgressBarThread):
                 raise _DownloadCanceledError() from None
             raise
 
-    def _response_identity(self, response):
-        return download_identity(response.url, self.replay_file_key)
+    def _response_identities(self, response) -> tuple[str, ...]:
+        url = response.url
+        exact = download_identity(url, self.replay_file_key)
+        if not self.replay_file_key and response.history and _ATTACHMENT_BLOB.search(urlsplit(self.url).path):
+            unsigned = without_attachment_signature(url)
+            if unsigned != url:
+                # 尚未使用签名归一化的检查点仍可按原响应地址验证。
+                return download_identity(unsigned), exact
+        return (exact,)
 
     def _range_stop(self, response, checkpoint: DownloadCheckpoint) -> int | None:
         if (
             not _identity_encoding(response)
             or response.headers.get("ETag") != checkpoint.etag
-            or self._response_identity(response) != checkpoint.response_url
+            or checkpoint.response_identity not in self._response_identities(response)
             or response.headers.get("Content-Type", "").lower().startswith("multipart/byteranges")
         ):
             return None
@@ -145,6 +165,7 @@ class LMSFileDownloadThread(ProgressBarThread):
         try:
             start, end, size = map(int, match.groups())
         except ValueError:
+            # 超长的数字字段也会被 int() 拒绝。
             return None
         if size != checkpoint.size or start != checkpoint.offset or not start <= end < size:
             return None
@@ -159,7 +180,7 @@ class LMSFileDownloadThread(ProgressBarThread):
         except HTTPError as error:
             # 关闭响应前读取服务端错误文本。
             try:
-                body = response.json() if error.response is not None else None
+                body = response.json()
             except (ValueError, RequestException):
                 body = None
             message = body.get("msg") if isinstance(body, dict) else None
@@ -172,15 +193,20 @@ class LMSFileDownloadThread(ProgressBarThread):
         identity_encoding = _identity_encoding(response)
         size = _body_size(response) if identity_encoding else None
         etag = response.headers.get("ETag", "")
-        response_url = self._response_identity(response) if _STRONG_ETAG.fullmatch(etag) else None
-        if identity_encoding and previous and (etag, response_url) == (previous.etag, previous.response_url):
+        response_identities = self._response_identities(response) if _STRONG_ETAG.fullmatch(etag) else ()
+        partial.discard()
+        if (
+            identity_encoding
+            and previous is not None
+            and etag == previous.etag
+            and previous.response_identity in response_identities
+        ):
             if size is not None and size != previous.size:
                 raise OSError(self.tr("服务器返回的文件大小与已下载版本不符"))
             size = previous.size
 
-        partial.discard()
-        if size and response_url and partial.claim():
-            checkpoint = DownloadCheckpoint(partial.source, response_url, etag, size, 0)
+        if size and response_identities and partial.claim():
+            checkpoint = DownloadCheckpoint(partial.source, response_identities[0], etag, size, 0)
             self._write_partial(response, destination, partial, checkpoint, size)
         else:
             self._write_full(response, destination, size)
@@ -204,24 +230,33 @@ class LMSFileDownloadThread(ProgressBarThread):
     def _write_partial(self, response, destination: Path, partial: PartialDownload,
                        checkpoint: DownloadCheckpoint, stop: int) -> DownloadCheckpoint | None:
         keep_partial = False
+        write_error = None
+        saved = None
         try:
-            write_error = None
             with partial.open(checkpoint.offset) as output:
+                def save_checkpoint() -> DownloadCheckpoint | None:
+                    return partial.record(checkpoint, output)
+
                 try:
-                    self._write_chunks(response, output, checkpoint.size, checkpoint.offset, stop=stop)
+                    self._write_chunks(
+                        response, output, checkpoint.size, checkpoint.offset, stop=stop, save_checkpoint=save_checkpoint,
+                    )
                 except _INTERRUPTED as error:
                     write_error = error
-                output.flush()
-                os.fsync(output.fileno())
+                self._check_canceled()
+                if write_error is not None or stop < checkpoint.size:
+                    saved = save_checkpoint()
+                else:
+                    output.flush()
+                    os.fsync(output.fileno())
 
             self._check_canceled()
-            if write_error is not None or stop < checkpoint.size:
-                saved = partial.record(checkpoint)
-                if write_error is not None:
-                    if saved is not None:
-                        keep_partial = True
-                        raise _IncompleteDownload(self.tr("连接中断。重新保存到同一路径可继续下载。")) from write_error
-                    raise write_error
+            if write_error is not None:
+                if saved is not None:
+                    keep_partial = True
+                    raise _IncompleteDownload(self.tr("连接中断。重新保存到同一路径可继续下载。")) from write_error
+                raise write_error
+            if stop < checkpoint.size:
                 if saved is None or saved.offset != stop:
                     raise OSError(self.tr("未能保存下载进度"))
                 keep_partial = True
@@ -239,8 +274,11 @@ class LMSFileDownloadThread(ProgressBarThread):
                 with suppress(OSError):
                     partial.discard()
 
-    def _write_chunks(self, response, output, size: int | None, offset: int, *, stop: int | None = None):
+    def _write_chunks(self, response, output, size: int | None, offset: int,
+                      *, stop: int | None = None,
+                      save_checkpoint: Callable[[], DownloadCheckpoint | None] | None = None):
         downloaded = offset
+        next_checkpoint = offset + _CHECKPOINT_INTERVAL
         if stop is None:
             stop = size
         self.progressPaused.emit(not size)
@@ -255,6 +293,9 @@ class LMSFileDownloadThread(ProgressBarThread):
                 raise OSError(self.tr("收到的数据超出预期范围"))
             if output.write(chunk) != len(chunk):
                 raise OSError(self.tr("未能完整写入下载文件"))
+            if save_checkpoint is not None and stop is not None and next_checkpoint <= downloaded < stop:
+                save_checkpoint()
+                next_checkpoint = downloaded + _CHECKPOINT_INTERVAL
             self._show_progress(downloaded, size)
 
         self._check_canceled()
@@ -262,6 +303,10 @@ class LMSFileDownloadThread(ProgressBarThread):
             raise _IncompleteDownload(self.tr("下载中断，文件未接收完整"))
 
     def _show_progress(self, downloaded: int, size: int | None):
+        now = monotonic()
+        if downloaded != size and now < self._next_progress_update:
+            return
+        self._next_progress_update = now + _PROGRESS_INTERVAL
         if size:
             self.progressChanged.emit(downloaded * 100 // size)
             self.messageChanged.emit(self.tr("{0} / {1}").format(format_size(downloaded), format_size(size)))
