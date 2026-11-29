@@ -32,6 +32,28 @@ def apply_linux_env_patches():
     sys.argv[0] = "xjtutoolbox"
 
 
+def apply_wayland_menu_tooltip_patch(platform_name: str) -> None:
+    """为 Wayland 上的 QFluentWidgets 菜单提示设定正确的窗口类型。"""
+    if not platform_name.startswith("wayland"):
+        return
+
+    from PyQt5.QtCore import Qt
+    from qfluentwidgets.components.widgets.menu import MenuActionListWidget
+    from qfluentwidgets.components.widgets.tool_tip import ItemViewToolTipDelegate
+
+    create_tooltip = ItemViewToolTipDelegate._createToolTip
+
+    def create_menu_tooltip(delegate):
+        tooltip = create_tooltip(delegate)
+        # Qt 5 会给 Qt.Tool 创建顶层 surface，并访问弹出菜单的空 xdg_toplevel。
+        if isinstance(delegate.parent(), MenuActionListWidget) and tooltip.windowType() == Qt.Tool:
+            flags = tooltip.windowFlags() & ~Qt.WindowType_Mask
+            tooltip.setWindowFlags(flags | Qt.ToolTip)
+        return tooltip
+
+    ItemViewToolTipDelegate._createToolTip = create_menu_tooltip
+
+
 def apply_linux_keyring_patches():
     """应用 Linux Keyring 崩溃保护修正"""
     if not sys.platform.startswith("linux"):
