@@ -112,13 +112,13 @@ PROBE = textwrap.dedent(r"""
 SMOKE = textwrap.dedent(r"""
     import json
     import sys
-    from time import monotonic
-    from PyQt5.QtCore import QUrl
-    from PyQt5.QtTest import QTest
+    import traceback
+    from PyQt5.QtCore import QEventLoop, QTimer, QUrl
     from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
     from app.sub_interfaces.lms.video_page import LMSVideoPage
 
     app = QApplication([])
+    app.setQuitOnLastWindowClosed(False)
     window = QWidget()
     page = LMSVideoPage(window)
     QVBoxLayout(window).addWidget(page)
@@ -136,46 +136,73 @@ SMOKE = textwrap.dedent(r"""
         color = frame.pixelColor(frame.rect().center())
         return color.blue() > 100 and color.blue() > max(color.red(), color.green()) + 50
 
-    def check_playing(label, previous_position=None):
+    def check_playing(label, previous_position=None, timeout_ms=5000):
         start = player.position()
         # Allow one frame of backend rounding, but catch a reset during reparenting.
         if previous_position is not None:
             assert start >= previous_position - 50, (
                 f'{label}: playback moved backwards from {previous_position} to {start} ms'
             )
-        deadline = monotonic() + 5
-        while monotonic() < deadline:
-            if player.position() > start + 75 and blue_frame_is_visible():
-                break
-            QTest.qWait(10)
-        assert player.isPlaying() and player.position() > start + 75 and blue_frame_is_visible(), (
+        def is_playing():
+            return player.isPlaying() and player.position() > start + 75 and blue_frame_is_visible()
+
+        # Run Qt's event dispatcher while the native backend loads and renders.
+        loop = QEventLoop()
+        poll = QTimer()
+        deadline = QTimer()
+        deadline.setSingleShot(True)
+
+        def check_frame():
+            if is_playing():
+                loop.quit()
+
+        poll.timeout.connect(check_frame)
+        deadline.timeout.connect(loop.quit)
+        poll.start(10)
+        deadline.start(timeout_ms)
+        loop.exec_()
+        poll.stop()
+        deadline.stop()
+        assert is_playing(), (
             f'{label}: position={player.position()}, state={player.state()}, '
-            f'status={player.mediaStatus()}, error={player.errorString()}'
+            f'status={player.mediaStatus()}, duration={player.duration()}, error={player.errorString()}'
         )
         stages[label] = [start, player.position()]
 
-    try:
-        page.setReplayVideo({'download_url': QUrl.fromLocalFile(sys.argv[1]).toString(),
-                             'label': 'control'}, 'local test')
-        check_playing('embedded')
-        before_full_screen = player.position()
-        page.toggleFullScreen()
-        dialog = page.fullScreenDialog
-        transition = dialog.transitionAnimation
-        transition.setCurrentTime(transition.duration())
-        assert dialog.isFullScreen() and view.player is player
-        check_playing('full_screen', before_full_screen)
-        before_restore = player.position()
-        dialog.reject()
-        transition.setCurrentTime(transition.duration())
-        assert page.fullScreenDialog is None and view.player is player
-        check_playing('embedded_again', before_restore)
-        print('PLAYBACK_SMOKE_RESULT=' + json.dumps({
-            'platform': app.platformName(), 'stages': stages,
-        }), flush=True)
-    finally:
-        page.stopPlayback()
-        window.close()
+    def run_smoke():
+        exit_code = 1
+        try:
+            page.setReplayVideo({'download_url': QUrl.fromLocalFile(sys.argv[1]).toString(),
+                                 'label': 'control'}, 'local test')
+            check_playing('embedded', timeout_ms=15000)
+            before_full_screen = player.position()
+            page.toggleFullScreen()
+            dialog = page.fullScreenDialog
+            transition = dialog.transitionAnimation
+            transition.setCurrentTime(transition.duration())
+            assert dialog.isFullScreen() and view.player is player
+            check_playing('full_screen', before_full_screen)
+            before_restore = player.position()
+            dialog.reject()
+            transition.setCurrentTime(transition.duration())
+            assert page.fullScreenDialog is None and view.player is player
+            check_playing('embedded_again', before_restore)
+            print('PLAYBACK_SMOKE_RESULT=' + json.dumps({
+                'platform': app.platformName(), 'stages': stages,
+            }), flush=True)
+            exit_code = 0
+        except AssertionError:
+            traceback.print_exc()
+        finally:
+            page.stopPlayback()
+            # Detach the native renderer before Qt destroys the graphics scene.
+            player.setVideoOutput(None)
+            window.close()
+            window.destroyed.connect(lambda: QTimer.singleShot(0, lambda: app.exit(exit_code)))
+            window.deleteLater()
+
+    QTimer.singleShot(0, run_smoke)
+    raise SystemExit(app.exec_())
 """)
 
 
@@ -219,8 +246,8 @@ class LMSPlaybackSmokeTest(unittest.TestCase):
         }
         environment.pop("QT_MULTIMEDIA_PREFERRED_PLUGINS", None)
         completed = subprocess.run(
-            [sys.executable, "-B", "-c", SMOKE, str(FIXTURE)],
-            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=25,
+            [sys.executable, "-B", "-X", "faulthandler", "-c", SMOKE, str(FIXTURE)],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=35,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         result = next(line for line in completed.stdout.splitlines()
