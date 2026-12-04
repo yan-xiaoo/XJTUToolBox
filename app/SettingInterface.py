@@ -19,7 +19,7 @@ from .cards.custom_switch_card import CustomSwitchSettingCard
 from .components.CustomMessageBox import ConfirmBox
 from .sub_interfaces.ResetVisitorIdDialog import ResetVisitorIdDialog
 from .threads.UpdateThread import checkUpdate, UpdateStatus
-from .utils.account_storage import AccountStorageError
+from .utils.account_storage import AccountFileKeyMissing, AccountStorageError
 from .utils.auto_start import add_to_startup, delete_from_startup
 from .utils.config import cfg, TraySetting
 from .utils import accounts, LOG_DIRECTORY
@@ -223,7 +223,7 @@ class SettingInterface(ScrollArea):
                                            self.tr("不再加密账户"), self.tr("取消启动时需要输入的账户加密密码"),
                                            self.accountGroup)
         self.clearCard = PushSettingCard(self.tr("清除"), FIF.CLEAR_SELECTION,
-                                         self.tr("清除所有账户"), self.tr("清除本地存储的所有账户信息并撤销账户加密"))
+                                         self.tr("清除所有账户"), self.tr("清除本地账户信息并重置账户加密密钥"))
         self.showAvatarCard = CustomSwitchSettingCard(
             FIF.EDUCATION,
             self.tr("显示当前账户头像"),
@@ -740,22 +740,57 @@ class SettingInterface(ScrollArea):
 
     @pyqtSlot()
     def _onClearAccountsClicked(self):
-        if accounts.encrypted:
-            msg = self.tr("清除后，所有账户信息将被删除，且不可恢复。\n账户加密将同时被解除")
+        self._confirmAccountReset(missing_key_only=False)
+
+    @pyqtSlot()
+    def promptMissingAccountKey(self):
+        if isinstance(accounts.storage_error, AccountFileKeyMissing):
+            self._confirmAccountReset(missing_key_only=True)
+
+    def _confirmAccountReset(self, *, missing_key_only: bool):
+        parent = self.window()
+        if missing_key_only:
+            title = self.tr("账户加密密钥丢失")
+            message = self.tr(
+                "无法打开现有账户文件。重置会备份原加密文件并清空账户列表，你需要重新登录。\n\n"
+                "也可以稍后在「设置 → 账户 → 清除所有账户」中手动重置。"
+            )
+            action = self.tr("重置")
+            cancel = self.tr("稍后处理")
+        elif isinstance(accounts.storage_error, AccountFileKeyMissing):
+            title = self.tr("清除所有账户")
+            message = self.tr("重置密钥并清空账户列表。原加密文件会备份，之后需要重新登录。")
+            action = self.tr("清除")
+            cancel = self.tr("取消")
         else:
-            msg = self.tr("清除后，所有账户信息将被删除，且不可恢复")
-        w = ConfirmBox(self.tr("清除所有账户"), msg, self.tr("清除"), self.tr("请输入“清除”以确认"), self)
-        w.yesButton.setText(self.tr("清除"))
-        if w.exec():
-            try:
-                warning = accounts.clear()
-            except AccountStorageError as exc:
-                InfoBar.error(self.tr("无法清除账户"), str(exc), parent=self)
-            else:
-                if warning is not None:
-                    InfoBar.warning(self.tr("账户列表已清空"), str(warning), parent=self)
-                else:
-                    InfoBar.success("", self.tr("清除账户成功"), parent=self)
+            title = self.tr("清除所有账户")
+            message = self.tr("所有本地账户信息将被删除，账户加密密码将解除，加密密钥将重置。此操作不可撤销。")
+            action = self.tr("清除")
+            cancel = self.tr("取消")
+
+        dialog = ConfirmBox(title, message, action, self.tr("请输入“{action}”以确认").format(action=action), parent)
+        dialog.bodyLabel.setWordWrap(True)
+        dialog.bodyLabel.setMaximumWidth(440)
+        dialog.yesButton.setText(action)
+        dialog.cancelButton.setText(cancel)
+        if not dialog.exec():
+            return
+
+        try:
+            result = accounts.clear(missing_key_only=missing_key_only)
+        except AccountStorageError as exc:
+            InfoBar.error(self.tr("无法重置账户存储"), str(exc), parent=parent)
+            return
+
+        details = list(result.warnings)
+        if result.backup is not None:
+            details.append(self.tr("原加密文件已备份至 {path}，找到原密钥后仍可尝试恢复。").format(path=result.backup))
+        if result.warnings:
+            InfoBar.warning(self.tr("账户列表已清空"), "\n".join(details), duration=-1, parent=parent)
+        elif result.backup is not None:
+            InfoBar.success(self.tr("账户存储已重置"), "\n".join(details), duration=-1, parent=parent)
+        else:
+            InfoBar.success(self.tr("账户列表已清空"), self.tr("账户加密密钥已重置"), parent=parent)
 
     @pyqtSlot()
     def _showAvatarClicked(self):

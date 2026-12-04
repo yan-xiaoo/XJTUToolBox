@@ -16,6 +16,7 @@ from app.utils.account_storage import (
     ACCOUNT_FILE_KEY_SERVICE,
     LEGACY_ACCOUNT_NAME,
     LEGACY_KEYRING_SERVICE,
+    AccountFileKeyMissing,
     AccountStorage,
     AccountStorageError,
 )
@@ -89,6 +90,10 @@ class AccountStorageTest(unittest.TestCase):
 
     def manager(self):
         return AccountManager(storage=AccountStorage(self.path))
+
+    def clear(self, manager, *, missing_key_only=False):
+        with patch.object(manager, "clear_all_session_state"), patch("app.utils.cache.remove_all_cache"):
+            return manager.clear(missing_key_only=missing_key_only)
 
     def test_many_accounts_use_only_a_small_keyring_entry(self):
         manager = self.manager()
@@ -230,11 +235,127 @@ class AccountStorageTest(unittest.TestCase):
         self.backend.items[self.legacy_item] = old_document(self.records, password=b"old-password")
         manager = self.manager()
         manager.initialize_storage()
-        manager.clear_all_session_state = Mock()
-        with patch("app.utils.cache.remove_all_cache"):
-            self.assertIsNone(manager.clear())
+        result = self.clear(manager)
+        self.assertIsNone(result.backup)
+        self.assertEqual(result.warnings, ())
         self.assertNotIn(self.legacy_item, self.backend.items)
         reloaded = self.manager()
         self.assertIsNone(reloaded.initialize_storage())
         self.assertTrue(reloaded.empty())
         self.assertFalse(reloaded.locked)
+
+    def test_confirmed_missing_key_reset_backs_up_old_file_and_accepts_new_accounts(self):
+        self.manager().storage.write(old_document(self.records), use_keyring=True)
+        # An earlier build wrote slot zero without an explicit slot field.
+        previous = json.loads(self.path.read_bytes())
+        del previous["key_slot"]
+        original = json.dumps(previous).encode()
+        self.path.write_bytes(original)
+        original_key = self.backend.items.pop(self.key_item)
+        self.backend.items[self.legacy_item] = old_document(self.records[:1])
+
+        manager = self.manager()
+        self.assertIsInstance(manager.initialize_storage(), AccountFileKeyMissing)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse(list(self.directory.glob("accounts-recovery-*.json")))
+        result = self.clear(manager, missing_key_only=True)
+        self.assertEqual(result.warnings, ())
+        self.assertEqual(result.backup.read_bytes(), original)
+        self.assertIsNone(manager.storage_error)
+        self.assertTrue(manager.empty())
+        self.assertNotIn(self.legacy_item, self.backend.items)
+
+        manager.append(Account("new", "new-password"))
+        reloaded = self.manager()
+        self.assertIsNone(reloaded.initialize_storage())
+        self.assertEqual(reloaded.current.username, "new")
+
+        self.backend.items[self.key_item] = original_key
+        backup = AccountManager(storage=AccountStorage(result.backup))
+        self.assertIsNone(backup.initialize_storage())
+        self.assertEqual(backup.current.username, "alice")
+
+    def test_settings_clear_rotates_key_and_leaves_session_key(self):
+        manager = self.manager()
+        manager.append(Account("first", "test-password"))
+        session_item = LEGACY_KEYRING_SERVICE, "session-file-key"
+        self.backend.items[session_item] = "independent-session-key"
+        for _ in range(2):
+            old_item, old_key = next((item, key) for item, key in self.backend.items.items() if item != session_item)
+            result = self.clear(manager)
+            self.assertEqual(result.warnings, ())
+            self.assertIsNone(result.backup)
+            self.assertNotIn(old_item, self.backend.items)
+            self.assertNotIn(old_key, self.backend.items.values())
+            self.assertEqual(self.backend.items[session_item], "independent-session-key")
+            self.assertEqual(len(self.backend.items), 2)
+            self.assertEqual(json.loads(manager.storage.read().text)["data"], [])
+            manager.append(Account("next", "test-password"))
+
+    def test_failed_reset_leaves_old_key_and_accounts_active(self):
+        manager = self.manager()
+        manager.append(Account("original", "test-password"))
+        source = self.path.read_bytes()
+        original_keyring = self.backend.items.copy()
+
+        with patch("app.utils.account_storage.os.replace", side_effect=PermissionError):
+            with self.assertRaises(AccountStorageError):
+                self.clear(manager)
+
+        self.assertEqual(self.backend.items, original_keyring)
+        self.assertEqual(self.path.read_bytes(), source)
+        self.assertEqual(manager.current.username, "original")
+        reloaded = self.manager()
+        self.assertIsNone(reloaded.initialize_storage())
+        self.assertEqual(reloaded.current.username, "original")
+
+    def test_failed_key_retirement_leaves_the_new_store_usable(self):
+        manager = self.manager()
+        manager.append(Account("original", "test-password"))
+        self.backend.fail_deletes = True
+
+        result = self.clear(manager)
+        self.assertEqual(len(result.warnings), 1)
+        self.assertIn(self.key_item, self.backend.items)
+        manager.append(Account("new", "new-password"))
+        reloaded = self.manager()
+        self.assertIsNone(reloaded.initialize_storage())
+        self.assertEqual(reloaded.current.username, "new")
+
+    def test_clearing_with_keyring_disabled_retires_the_previous_key(self):
+        manager = self.manager()
+        manager.append(Account("original", "test-password"))
+        manager.save_suitable(use_keyring=False)
+        self.config.useKeyring.value = False
+
+        result = self.clear(manager)
+        self.assertEqual(result.warnings, ())
+        self.assertNotIn(self.key_item, self.backend.items)
+        self.assertEqual(json.loads(self.path.read_bytes())["data"], [])
+
+    def test_missing_key_confirmation_does_not_reset_if_key_was_restored(self):
+        manager = self.manager()
+        manager.append(Account("original", "test-password"))
+        source = self.path.read_bytes()
+        key = self.backend.items.pop(self.key_item)
+        reloaded = self.manager()
+        self.assertIsInstance(reloaded.initialize_storage(), AccountFileKeyMissing)
+        self.backend.items[self.key_item] = key
+
+        with self.assertRaises(AccountStorageError):
+            self.clear(reloaded, missing_key_only=True)
+        self.assertEqual(self.path.read_bytes(), source)
+        self.assertEqual(self.backend.items[self.key_item], key)
+
+    def test_write_detects_missing_key_and_emits_recovery_signal_once(self):
+        manager = self.manager()
+        manager.append(Account("original", "test-password"))
+        del self.backend.items[self.key_item]
+        signal = Mock()
+        manager.accountFileKeyMissing.connect(signal)
+
+        for _ in range(2):
+            with self.assertRaises(AccountFileKeyMissing):
+                manager.save_suitable()
+        signal.assert_called_once_with()
+        self.assertIsInstance(manager.storage_error, AccountFileKeyMissing)

@@ -8,7 +8,7 @@ from uuid import uuid4
 from Crypto.Cipher import AES
 from PyQt5.QtCore import pyqtSignal, QObject
 
-from .account_storage import AccountStorage, AccountStorageError, StoredAccounts
+from .account_storage import AccountFileKeyMissing, AccountResetResult, AccountStorage, AccountStorageError, StoredAccounts
 from .session_manager import SessionManager
 from .config import cfg
 from .log import logger
@@ -136,6 +136,7 @@ class AccountManager(QObject):
     accountAdded = pyqtSignal()
     accountDeleted = pyqtSignal()
     currentAccountChanged = pyqtSignal()
+    accountFileKeyMissing = pyqtSignal()
     # 被加密的账户信息被解密了
     accountDecrypted = pyqtSignal()
     # 账户变成需要加密的/不需要加密的
@@ -282,8 +283,8 @@ class AccountManager(QObject):
         if self.locked:
             raise AccountStorageError("请先输入账户加密密码解锁。")
 
-    def _persist(self, accounts: list[Account], current: Account | None, key: bytes | None, *, use_keyring: bool,
-                 clear: bool = False) -> AccountStorageError | None:
+    def _persist(self, accounts: list[Account], current: Account | None, key: bytes | None,
+                 *, use_keyring: bool) -> None:
         self._check_readable()
         data = [account.to_diction() for account in accounts]
         document = {"data": data, "encrypted": key is not None,
@@ -298,8 +299,13 @@ class AccountManager(QObject):
             digest = hashlib.md5(salt.encode() + aes_key, usedforsecurity=False).hexdigest()
             document.update(data=cipher.encrypt(pad(json.dumps(data).encode())).hex(),
                             salt=salt, md5=digest)
-        self.storage.write(json.dumps(document, ensure_ascii=False), use_keyring=use_keyring)
-        return self._finish_legacy_migration(clear=clear)
+        try:
+            self.storage.write(json.dumps(document, ensure_ascii=False), use_keyring=use_keyring)
+        except AccountFileKeyMissing as exc:
+            self.storage_error = exc
+            self.accountFileKeyMissing.emit()
+            raise
+        self._finish_legacy_migration()
 
     @staticmethod
     def _parse_document(text: str) -> dict:
@@ -399,18 +405,22 @@ class AccountManager(QObject):
         self.encrypted = key is not None
         self.accountEncryptStateChanged.emit()
 
-    def clear(self) -> AccountStorageError | None:
-        """Replace the account list before removing caches or legacy credentials."""
-        warning = self._persist([], None, None, use_keyring=cfg.useKeyring.value, clear=True)
+    def clear(self, *, missing_key_only: bool = False) -> AccountResetResult:
+        """Reset account storage before removing caches or legacy credentials."""
+        result = self.storage.reset(use_keyring=cfg.useKeyring.value, missing_key_only=missing_key_only)
+        warning = self._finish_legacy_migration(clear=True)
         self.clear_all_session_state(include_persisted=True)
         self.accounts.clear()
         self._locked_document = None
+        self.storage_error = None
         self.current = None
         self._set_encryption_key(None)
         self.accountCleared.emit()
         from app.utils.cache import remove_all_cache
         remove_all_cache()
-        return warning
+        if warning is not None:
+            return AccountResetResult(result.backup, (*result.warnings, str(warning)))
+        return result
 
     def restore_all_session_state(self) -> None:
         """恢复所有账号持久化保存的 Session 状态。"""

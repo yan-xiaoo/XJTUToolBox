@@ -10,7 +10,7 @@ from .sub_interfaces.AvatarDialog import AvatarDialog
 from .sub_interfaces.EncryptDialog import DecryptFrame
 from .utils import StyleSheet, cfg, AccountDataManager
 from .utils.account import Account, AccountManager
-from .utils.account_storage import AccountStorageError
+from .utils.account_storage import AccountFileKeyMissing, AccountStorageError
 
 
 class BadgeLabel(QLabel):
@@ -450,7 +450,10 @@ class AccountInterface(ScrollArea):
 
     def _onAddAccountClicked(self):
         if self.accounts.storage_error is not None:
-            InfoBar.error(self.tr("无法添加账户"), str(self.accounts.storage_error), parent=self)
+            message = str(self.accounts.storage_error)
+            if isinstance(self.accounts.storage_error, AccountFileKeyMissing):
+                message += self.tr("请在「设置 → 账户 → 清除所有账户」中重置。")
+            InfoBar.error(self.tr("无法添加账户"), message, parent=self)
             return
         if not self.accountClickable:
             InfoBar.error(self.tr("无法添加账户"), self.tr("请先解密账户"), duration=2000, parent=self)
