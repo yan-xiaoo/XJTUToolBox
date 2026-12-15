@@ -1,6 +1,6 @@
 import json
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,6 +8,7 @@ from ss import Activity, ActivityStatus, ApplyMode, Order, SsActivity, SsError, 
 from ss.activity import ActivityDetail, MyApply, _rows
 
 TEST_DOMAIN = "auth-session"
+TEST_REGRESSION = True
 
 ROW = {
     "HDDM": "A1", "HDMC": "高等数学学习方法讲座", "HDLX_DISPLAY": "学术科技", "SSBM_DISPLAY": "数学学院",
@@ -50,6 +51,12 @@ class SsActivityParseTest(unittest.TestCase):
         with self.assertRaisesRegex(SsError, "报名已截止"):
             SsActivity(session).apply("A1")
 
+    def test_detail_rejects_unrelated_activity(self):
+        session = Mock()
+        session.post.return_value = _response({"code": "0", "data": DETAIL})
+        with self.assertRaisesRegex(SsError, "不符"):
+            SsActivity(session).detail("A2")
+
     def test_detail_fields_and_explicit_tag_across_html(self):
         d = ActivityDetail.from_row(DETAIL)
         self.assertEqual(d.apply_mode, ApplyMode.ONE_CLICK)
@@ -65,6 +72,23 @@ class SsActivityParseTest(unittest.TestCase):
         self.assertEqual(ActivityDetail.from_row({**DETAIL, "HASAPPLY": "1"}).apply_blocker(datetime(2026, 11, 25)),
                          "已经报过名了")
         self.assertIn("网页", ActivityDetail.from_row({**DETAIL, "BMFS": "3"}).apply_blocker(datetime(2026, 11, 25)))
+
+    def test_beijing_registration_window_keeps_seconds(self):
+        data = ActivityDetail.from_row({
+            **DETAIL, "BMKSSJ": "2026-11-26 17:30:30", "BMJSSJ": "2026-11-26 18:00:59",
+        })
+        self.assertIn("还没开始", data.apply_blocker(datetime(2026, 11, 26, 17, 30, 29)) or "")
+        self.assertIsNone(data.apply_blocker(datetime(2026, 11, 26, 18, 0, 30)))
+        self.assertIsNone(data.apply_blocker(datetime(2026, 11, 26, 9, 30, 30, tzinfo=timezone.utc)))
+        self.assertIn("已截止", data.apply_blocker(datetime(2026, 11, 26, 10, 1, tzinfo=timezone.utc)) or "")
+
+    def test_default_clock_uses_beijing_time(self):
+        now = datetime.now(timezone(timedelta(hours=8)))
+        data = ActivityDetail.from_row({
+            **DETAIL, "BMKSSJ": (now - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S"),
+            "BMJSSJ": (now + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        self.assertIsNone(data.apply_blocker())
 
     def test_tags_prefer_explicit_over_guess(self):
         a = Activity.from_row({**ROW, "SFXYBM": "0", "KCXZ_DISPLAY": "选修"})

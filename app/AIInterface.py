@@ -3,8 +3,8 @@ from __future__ import annotations
 import html
 import threading
 import time
-from dataclasses import dataclass
-from dataclasses import replace
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -33,6 +33,7 @@ from qfluentwidgets import (
     InfoBarPosition,
     LineEdit,
     ListWidget,
+    MessageBox,
     PopUpAniStackedWidget,
     PasswordLineEdit,
     PrimaryPushButton,
@@ -89,6 +90,7 @@ class _AIRequestThread(QThread):
     webSearchDisabled = pyqtSignal(object)
     cancelled = pyqtSignal()
     stageChanged = pyqtSignal(str)
+    activityConfirmationRequested = pyqtSignal(str, object, object)
     MAX_TOOL_ROUNDS = 6
 
     def __init__(
@@ -163,6 +165,19 @@ class _AIRequestThread(QThread):
         else:
             self.succeeded.emit(_AIRequestOutcome(result, search_count, self.session_id))
 
+    def _confirm_activity(self, action, detail):
+        """由主线程逐次确认，取消请求时无需等待弹窗关闭。"""
+        if self.cancel_event.is_set() or not self.receivers(self.activityConfirmationRequested):
+            return False
+        decision = Future()
+        self.activityConfirmationRequested.emit(action, detail, decision)
+        while not self.cancel_event.is_set():
+            try:
+                return decision.result(timeout=0.1) and not self.cancel_event.is_set()
+            except TimeoutError:
+                continue
+        return False
+
     def _complete(self, messages):
         """有工具时循环：模型调工具 → 回填结果 → 再问，直到给出文字回答。工具往返只留在本次请求里。"""
         if self.tool_runner is None:
@@ -172,13 +187,16 @@ class _AIRequestThread(QThread):
             if not result.tool_calls or self.cancel_event.is_set():
                 return result
             self.stageChanged.emit("tools")
-            messages.append(ChatMessage("assistant", result.text, tool_calls=result.tool_calls))
+            messages.append(ChatMessage(
+                "assistant", result.text, tool_calls=result.tool_calls, reasoning_content=result.reasoning_content,
+            ))
             for call in result.tool_calls:
                 if self.cancel_event.is_set():
                     return result
                 messages.append(ChatMessage("tool", self.tool_runner(call) or "（无结果）", tool_call_id=call.id))
             self.stageChanged.emit("thinking")
-        return replace(result, text=result.text or "工具调用轮数已达上限，请把问题说得更具体后重试。")
+        # 最后一轮也可能刚完成写操作，必须把结果交给模型总结，不再提供工具。
+        return self.ai_client.complete(messages, self.config)
 
 
 class _ModelListThread(QThread):
@@ -705,7 +723,6 @@ class AIInterface(QFrame):
                 self.tr("暂时不能删除"), self.tr("请先取消或等待当前请求完成。"), parent=self
             )
             return
-        from qfluentwidgets import MessageBox
         box = MessageBox(
             self.tr("删除本地对话"),
             self.tr(f"确定删除“{self._activeSession().title}”及其本地历史吗？"),
@@ -960,7 +977,6 @@ class AIInterface(QFrame):
             return
         if not self.saveConfiguration():
             return
-        from qfluentwidgets import MessageBox
         box = MessageBox(
             self.tr("下载本地模型"),
             self.tr(f"将通过本机 Ollama 下载“{model}”。模型可能占用数 GB 空间，是否继续？"),
@@ -1026,8 +1042,7 @@ class AIInterface(QFrame):
             account_directory=account_directory,
         )
 
-    @staticmethod
-    def _ssSessionFactory():
+    def _configureActivityTool(self, thread):
         """发送时快照当前账户，工作线程里按需登录智慧社区。"""
         from app.utils import accounts
         account = accounts.current
@@ -1035,6 +1050,8 @@ class AIInterface(QFrame):
         def factory():
             if account is None:
                 raise RuntimeError("还没有添加账户，请先在「账户」页登录")
+            if accounts.current is not account:
+                raise RuntimeError("账户已切换")
             session = account.session_manager.get_session("ss")
             session.ensure_login(
                 account.username,
@@ -1044,7 +1061,32 @@ class AIInterface(QFrame):
             )
             return session
 
-        return factory
+        def confirm(action, detail, decision):
+            def active():
+                return (thread is self.requestThread and not thread.cancel_event.is_set()
+                        and account is not None and accounts.current is account
+                        and self.capabilityChecks["ss_activity"].isChecked())
+
+            accepted = False
+            try:
+                if not active():
+                    return
+                operation = self.tr("报名") if action == "apply" else self.tr("取消报名")
+                prompt = self.tr("账户 {account} 将对以下活动执行「{action}」：\n{title}\n{start}  {place}").format(
+                    account=account.username, action=operation, title=detail.base.title,
+                    start=detail.base.start, place=detail.place,
+                )
+                box = MessageBox(self.tr("问舟 · 确认操作"), prompt, self.window())
+                box.contentLabel.setTextFormat(Qt.PlainText)
+                box.yesButton.setText(operation)
+                box.cancelButton.setText(self.tr("返回"))
+                box.cancelButton.setFocus()
+                accepted = bool(box.exec()) and active()
+            finally:
+                decision.set_result(accepted)
+
+        thread.activityConfirmationRequested.connect(confirm, Qt.QueuedConnection)
+        thread.tool_runner = make_activity_runner(factory, confirm=thread._confirm_activity)
 
     @pyqtSlot()
     def sendMessage(self) -> None:
@@ -1120,10 +1162,10 @@ class AIInterface(QFrame):
                 "endpoint": self.profile.search_endpoint,
                 "limit": self.profile.search_result_limit,
             }
-        context_text, tool_runner = local_context.text, None
+        context_text = local_context.text
+        use_activity = "ss_activity" in self.profile.capability_ids and config.protocol in {"openai", "anthropic"}
         if "ss_activity" in self.profile.capability_ids:
-            if config.protocol in {"openai", "anthropic"}:
-                tool_runner = make_activity_runner(self._ssSessionFactory())
+            if use_activity:
                 note = "可调用 activity 工具查询智慧社区活动；报名、取消报名前必须先 detail 核对，并得到用户明确同意。"
             else:
                 note = "用户开启了「活动报名」，但当前协议不支持工具调用；请告诉用户切换到 OpenAI 或 Anthropic 协议后再查。"
@@ -1135,9 +1177,10 @@ class AIInterface(QFrame):
             search_settings=search_settings,
             local_context=context_text,
             session_id=session.id,
-            tool_runner=tool_runner,
             parent=self,
         )
+        if use_activity:
+            self._configureActivityTool(thread)
         self.requestThread = thread
         thread.stageChanged.connect(self._onRequestStageChanged)
         thread.succeeded.connect(self._onResult)

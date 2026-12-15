@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import html
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 
-from PyQt5.QtCore import QThread, QUrl, pyqtSignal
+from PyQt5.QtCore import QThreadPool, Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QFont
-from PyQt5.QtWidgets import QTableWidgetItem
+from PyQt5.QtWidgets import QApplication, QTableWidgetItem
 from qfluentwidgets import (
     BodyLabel, ComboBox, LineEdit, MessageBox, PrimaryPushButton, PushButton, SearchLineEdit, TextBrowser,
     themeColor,
@@ -20,34 +20,10 @@ _HTML_TAG = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.S | re.I)
 _TAG_COLUMN = 6
 
 
-class _DetailPrefetchThread(QThread):
-    """列表接口不带正文：后台逐个拉详情补标签（不调浏览记分接口），最多同时 3 个。"""
-
-    detailReady = pyqtSignal(object)
-
-    def __init__(self, session, ids: list[str], parent=None):
-        super().__init__(parent)
-        self.session = session
-        self.ids = ids
-
-    def run(self):
-        api = SsActivity(self.session)
-        pool = ThreadPoolExecutor(3)
-        try:
-            futures = [pool.submit(api.detail, one) for one in self.ids]
-            for future in as_completed(futures):
-                if self.isInterruptionRequested():
-                    break
-                try:
-                    self.detailReady.emit(future.result())
-                except Exception:
-                    continue
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
-
 class SsActivityInterface(CampusPage):
     """智慧社区活动：搜索、集体活动候选、详情、一键报名 / 取消、现场签到、我的报名。"""
+
+    _detailReady = pyqtSignal(int, object)
 
     def __init__(self, parent=None):
         super().__init__("ssActivityInterface", "活动报名", "智慧社区活动，集体活动证明与课外学分的主要来源", parent)
@@ -57,7 +33,12 @@ class SsActivityInterface(CampusPage):
         self._activities: dict[str, Activity] = {}
         # 活动 id → (描述里明写的标签, 是否要报名)，来自详情
         self._cardInfo: dict[str, tuple[list[str], bool]] = {}
-        self._prefetch: _DetailPrefetchThread | None = None
+        # 不同搜索共用同一个池，切换列表时仍然最多并发三个详情请求。
+        self._prefetch = QThreadPool(self)
+        self._prefetch.setMaxThreadCount(3)
+        self._prefetch_generation = 0
+        self._detailReady.connect(self._on_prefetched)
+        QApplication.instance().aboutToQuit.connect(self._stop_prefetch)
 
         self.keywordEdit = SearchLineEdit(self.view)
         self.keywordEdit.setPlaceholderText(self.tr("活动名称关键词"))
@@ -88,7 +69,8 @@ class SsActivityInterface(CampusPage):
         self.vBoxLayout.addWidget(self.table, 1)
 
         self.detailView = TextBrowser(self.view)
-        self.detailView.setOpenExternalLinks(True)
+        self.detailView.setOpenLinks(False)
+        self.detailView.anchorClicked.connect(self._open_link)
         self.detailView.setMinimumHeight(260)
         self.vBoxLayout.addWidget(self.detailView)
         self.applyButton = PrimaryPushButton(self.tr("一键报名"), self.view)
@@ -109,6 +91,7 @@ class SsActivityInterface(CampusPage):
     # ---- 状态 ----
 
     def on_account_changed(self):
+        self.view.setEnabled(True)
         self._stop_prefetch()
         self._auto_loaded = False
         self._ids = []
@@ -124,11 +107,13 @@ class SsActivityInterface(CampusPage):
             return
         self.search()
 
-    def _run(self, message: str, worker, on_result) -> None:
-        if not self.require_account():
-            return
-        if self.start_job("ss", message, worker, on_result):
-            self._auto_loaded = True
+    def _run(self, message: str, worker, on_result) -> bool:
+        if not self.view.isEnabled() or not self.require_account():
+            return False
+        if not self.start_job("ss", message, worker, on_result):
+            return False
+        self._auto_loaded = True
+        return True
 
     # ---- 列表 ----
 
@@ -192,20 +177,25 @@ class SsActivityInterface(CampusPage):
         account = accounts.current
         if not ids or account is None:
             return
-        thread = _DetailPrefetchThread(account.session_manager.get_session("ss"), ids, self)
-        thread.detailReady.connect(self._record)
-        thread.finished.connect(thread.deleteLater)
-        self._prefetch = thread
-        thread.start()
+        api = SsActivity(account.session_manager.get_session("ss"))
+        for activity_id in ids:
+            self._prefetch.start(partial(self._fetch_detail, api, activity_id, self._prefetch_generation))
+
+    def _fetch_detail(self, api: SsActivity, activity_id: str, generation: int) -> None:
+        try:
+            detail = api.detail(activity_id)
+            self._detailReady.emit(generation, detail)
+        except Exception:
+            # 预取只为补充标签，用户点击活动时会重新请求并显示错误。
+            return
+
+    def _on_prefetched(self, generation: int, detail: ActivityDetail) -> None:
+        if generation == self._prefetch_generation:
+            self._record(detail)
 
     def _stop_prefetch(self) -> None:
-        if self._prefetch is not None:
-            try:
-                self._prefetch.requestInterruption()
-                self._prefetch.detailReady.disconnect(self._record)
-            except (RuntimeError, TypeError):
-                pass
-            self._prefetch = None
+        self._prefetch_generation += 1
+        self._prefetch.clear()
 
     def _fill_mine(self, applies) -> None:
         self._stop_prefetch()
@@ -221,10 +211,15 @@ class SsActivityInterface(CampusPage):
     def load_detail(self, row: int):
         if not 0 <= row < len(self._ids):
             return
+        if not self.view.isEnabled():
+            return
         activity_id = self._ids[row]
+        self._show_detail(None)
         self._run(self.tr("正在读取活动详情..."), lambda s: SsActivity(s).detail(activity_id), self._show_detail)
 
     def _show_detail(self, detail: ActivityDetail | None) -> None:
+        if detail is None or self._detail is None or detail.base.id != self._detail.base.id:
+            self.codeEdit.clear()
         self._detail = detail
         has = detail is not None
         if has:
@@ -271,10 +266,40 @@ class SsActivityInterface(CampusPage):
             lines.append(f"<p><b>{self.tr('须知')}</b>：{html.escape(detail.notice)}</p>")
         self.detailView.setHtml("".join(lines))
 
+    @staticmethod
+    def _open_link(url: QUrl) -> None:
+        if url.scheme() in ("https", "http") and url.host():
+            QDesktopServices.openUrl(url)
+
+    def _submit(self, message: str, worker, success: str) -> None:
+        # CampusPage 启动新任务时会丢弃上次回调，写请求期间不能切换任务。
+        account = accounts.current
+
+        def submit(session):
+            if accounts.current is not account:
+                raise RuntimeError("账户已切换，请重新选择活动")
+            return worker(SsActivity(session))
+
+        def completed(_result):
+            self.view.setEnabled(True)
+            self._refresh_detail(success)
+
+        if self._run(message, submit, completed):
+            self.view.setEnabled(False)
+            job = self.thread
+
+            def failed():
+                if self.thread is job:
+                    self.view.setEnabled(True)
+
+            self.processWidget.canceled.connect(failed)
+
     def _refresh_detail(self, message: str) -> None:
         if self._detail is None:
             return
         activity_id = self._detail.base.id
+        # 已提交成功。刷新失败时也不能继续使用旧的报名状态或验证码。
+        self._show_detail(None)
         self.success(self.tr("操作成功"), message)
         self._run(self.tr("正在刷新活动详情..."), lambda s: SsActivity(s).detail(activity_id), self._show_detail)
 
@@ -287,34 +312,37 @@ class SsActivityInterface(CampusPage):
             self.warn(self.tr("无法报名"), blocker)
             return
         box = MessageBox(self.tr("确认报名"), self.tr("报名「{t}」？").format(t=detail.base.title), self.window())
-        if not box.exec():
+        box.contentLabel.setTextFormat(Qt.PlainText)
+        if not box.exec() or self._detail is not detail:
             return
         activity_id = detail.base.id
         note = self.tr("已报名，需审核，结果见「我的报名」") if detail.need_review else self.tr("已报名")
-        self._run(self.tr("正在报名..."), lambda s: SsActivity(s).apply(activity_id), lambda _r: self._refresh_detail(note))
+        if blocker := detail.apply_blocker():
+            self.warn(self.tr("无法报名"), blocker)
+            return
+        self._submit(self.tr("正在报名..."), lambda api: api.apply(activity_id), note)
 
     def cancel(self):
         detail = self._detail
         if detail is None or not detail.can_cancel:
             return
         box = MessageBox(self.tr("取消报名"), self.tr("取消「{t}」的报名？").format(t=detail.base.title), self.window())
-        if not box.exec():
+        box.contentLabel.setTextFormat(Qt.PlainText)
+        if not box.exec() or self._detail is not detail:
             return
         activity_id = detail.base.id
-        self._run(self.tr("正在取消报名..."), lambda s: SsActivity(s).cancel(activity_id),
-                  lambda _r: self._refresh_detail(self.tr("已取消报名")))
+        self._submit(self.tr("正在取消报名..."), lambda api: api.cancel(activity_id), self.tr("已取消报名"))
 
     def sign_in(self):
         detail = self._detail
         code = self.codeEdit.text().strip()
-        if detail is None:
+        if detail is None or not detail.onsite_sign_in:
             return
-        if not (len(code) == 6 and code.isalnum()):
+        if not (len(code) == 6 and code.isascii() and code.isalnum()):
             self.warn(self.tr("验证码格式不对"), self.tr("请输入现场给出的 6 位验证码"))
             return
         activity_id = detail.base.id
-        self._run(self.tr("正在签到..."), lambda s: SsActivity(s).sign_in(activity_id, code),
-                  lambda _r: (self.codeEdit.clear(), self._refresh_detail(self.tr("签到 / 签退成功"))))
+        self._submit(self.tr("正在签到..."), lambda api: api.sign_in(activity_id, code), self.tr("签到 / 签退成功"))
 
     def open_web(self):
         if self._detail is not None:

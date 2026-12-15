@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 
-from ss import Activity, Order, SsActivity, SsError
+from ss import Activity, ActivityDetail, Order, SsActivity, SsError
 
 from .providers import ToolCall, ToolDefinition
+
+ConfirmActivity = Callable[[str, ActivityDetail], bool]
 
 ACTIVITY_TOOL = ToolDefinition(
     "activity",
@@ -55,7 +57,7 @@ def _line(a: Activity) -> str:
     return "｜".join(p for p in parts if p)
 
 
-def run_activity(api: SsActivity, arguments: Mapping[str, object]) -> str:
+def run_activity(api: SsActivity, arguments: Mapping[str, object], *, confirm: ConfirmActivity | None = None) -> str:
     """执行一次 activity 调用，返回给模型的文本。apply 前代码侧再核一遍报名时间，不全指望模型。"""
     action = str(arguments.get("action") or "search")
     activity_id = str(arguments.get("id") or "").strip()
@@ -80,9 +82,16 @@ def run_activity(api: SsActivity, arguments: Mapping[str, object]) -> str:
     if not activity_id:
         return "错误：缺少 id"
     d = api.detail(activity_id)
+    if action in ("apply", "cancel") and (d.base.id != activity_id or not d.base.title):
+        return "未操作：无法核对活动信息"
     if action == "apply":
         blocker = d.apply_blocker()
         if blocker:
+            return f"未报名：{blocker}"
+        if confirm is None or not confirm(action, d):
+            return "未报名：用户未在客户端确认，请勿重复请求"
+        # 确认框打开期间报名窗口可能已关闭。
+        if blocker := d.apply_blocker():
             return f"未报名：{blocker}"
         api.apply(activity_id)
         return f"已报名：{d.base.title}" + ("；需审核，结果看 mine" if d.need_review else "")
@@ -91,6 +100,8 @@ def run_activity(api: SsActivity, arguments: Mapping[str, object]) -> str:
             return "未取消：还没报名"
         if not d.can_cancel:
             return "未取消：这个活动不允许取消报名"
+        if confirm is None or not confirm(action, d):
+            return "未取消：用户未在客户端确认，请勿重复请求"
         api.cancel(activity_id)
         return f"已取消报名：{d.base.title}"
     lines = [_line(d.base)]
@@ -118,7 +129,9 @@ def run_activity(api: SsActivity, arguments: Mapping[str, object]) -> str:
     return "\n".join(lines)
 
 
-def make_activity_runner(session_factory: Callable[[], object]) -> Callable[[ToolCall], str]:
+def make_activity_runner(
+    session_factory: Callable[[], object], *, confirm: ConfirmActivity | None = None,
+) -> Callable[[ToolCall], str]:
     """session_factory 在工作线程里登录智慧社区并返回会话；同一次请求只登录一次。"""
     api: SsActivity | None = None
 
@@ -129,10 +142,11 @@ def make_activity_runner(session_factory: Callable[[], object]) -> Callable[[Too
         try:
             if api is None:
                 api = SsActivity(session_factory())
-            return run_activity(api, call.arguments)
+            return run_activity(api, call.arguments, confirm=confirm)
         except SsError as error:
             return f"失败：{error}"
-        except Exception as error:
-            return f"失败：{error or type(error).__name__}"
+        except Exception:
+            # 原始登录异常可能包含账号信息或带票据的 URL，不能发给模型。
+            return "失败：智慧社区登录或连接失败，请在活动报名页检查登录状态"
 
     return run

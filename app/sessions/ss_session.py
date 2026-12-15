@@ -10,7 +10,7 @@ import requests
 from auth import ServerError
 from auth.new_login import NewLogin
 from auth.new_qrcode_login import NewQRCodeLogin
-from ss.activity import APP_BASE, APP_INDEX, APP_NAME, DEFAULT_APP_ID, HOST, PUB_BASE
+from ss.activity import APP_BASE, APP_INDEX, APP_NAME, DEFAULT_APP_ID, HOST, PUB_BASE, SsError
 from .common_session import CommonLoginSession
 from ..utils import cfg
 
@@ -57,18 +57,27 @@ class SsSession(CommonLoginSession):
             allow_qrcode_login=kwargs.get("allow_qrcode_login") is not False,
         )
         page = self.get(APP_INDEX, allow_redirects=True, timeout=20, _skip_auth_check=True)
+        if page.status_code != 200:
+            raise ServerError(page.status_code, f"智慧社区首页返回 HTTP {page.status_code}")
         if not page.url.startswith(f"https://{HOST}/") or self.is_auth_failure_response(page):
             raise ServerError(102, "智慧社区登录没有完成，请重新登录")
         match = _APP_ID_IN_PAGE.search(page.text)
         app = {"APPID": match[1] if match else DEFAULT_APP_ID, "APPNAME": APP_NAME}
         # 页面脚本 spriteFrame.js 启动时的两步：先取角色配置，再取菜单——后者把默认角色写进会话
-        self._post_emap(f"{PUB_BASE}/MobileCommon/getSelRoleConfig.do", app)
+        if not self._post_emap(f"{PUB_BASE}/MobileCommon/getSelRoleConfig.do", app):
+            raise ServerError(1, "智慧社区角色加载失败，请稍后重试")
         if not self._post_emap(f"{PUB_BASE}/MobileCommon/getMenuInfo.do", app):
             raise ServerError(1, "智慧社区没有分配到身份，请稍后重试")
         self.reset_timeout()
         self.has_login = True
 
     _re_login = _login
+
+    def _retry_request_after_auth_failure(self, method, url, request_headers, request_kwargs):
+        # 不能确认写入是否成功，自动重放可能把签到变成签退。
+        if url.endswith(("/saveActivityApply.do", "/cancelBm.do", "/saveCcQdqt.do")):
+            raise SsError("智慧社区登录已失效，请刷新活动详情核对结果后再操作")
+        return super()._retry_request_after_auth_failure(method, url, request_headers, request_kwargs)
 
     def is_auth_failure_response(self, response: requests.Response) -> bool:
         """会话失效时 Controller 接口被 302 到 CAS，或直接回一张 HTML 页。"""
@@ -79,6 +88,7 @@ class SsSession(CommonLoginSession):
             path.endswith(".do")
             and "Controller" in path
             and "html" in response.headers.get("Content-Type", "").lower()
+            and response.text.lstrip().startswith("<")
         )
 
     def validate_login(self) -> bool:

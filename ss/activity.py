@@ -10,7 +10,7 @@ import enum
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 HOST = "ss.xjtu.edu.cn"
 APP_NAME = "swmsyxsfzapp"
@@ -31,7 +31,8 @@ GROUP_PROOF_WORDS = ("讲座", "报告", "分享", "宣讲", "论坛", "沙龙",
 # 描述里出现即可确认的标签词
 EXPLICIT_TAG_WORDS = ("集体活动", "校级活动", "院级活动")
 _TAGS_AND_SPACE = re.compile(r"<[^>]*>|&nbsp;|&#160;|\s|　")
-_TIME = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?")
+_BEIJING = timezone(timedelta(hours=8))
+_TIME = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?")
 
 
 class SsError(RuntimeError):
@@ -62,7 +63,7 @@ def parse_time(text: str) -> datetime | None:
     if not m:
         return None
     try:
-        return datetime(int(m[1]), int(m[2]), int(m[3]), int(m[4] or 0), int(m[5] or 0))
+        return datetime(int(m[1]), int(m[2]), int(m[3]), int(m[4] or 0), int(m[5] or 0), int(m[6] or 0))
     except ValueError:
         return None
 
@@ -174,7 +175,11 @@ class ActivityDetail:
 
     def apply_blocker(self, now: datetime | None = None) -> str | None:
         """现在能不能一键报名；不能时给出原因。"""
-        now = now or datetime.now()
+        # 接口和未带时区的测试时间均为北京时间。
+        if now is None:
+            now = datetime.now(_BEIJING)
+        if now.tzinfo is not None:
+            now = now.astimezone(_BEIJING).replace(tzinfo=None)
         start, end = parse_time(self.apply_start), parse_time(self.apply_end)
         if not self.need_apply:
             return "这个活动不用报名"
@@ -333,7 +338,10 @@ class SsActivity:
         row = _single(self._call("ykHdController/getActivityDetail.do", {"HDDM": activity_id}))
         if row is None:
             raise SsError("没找到这个活动")
-        return ActivityDetail.from_row(row)
+        detail = ActivityDetail.from_row(row)
+        if not detail.base.id or detail.base.id != activity_id:
+            raise SsError("活动详情与请求不符，请刷新后重试")
+        return detail
 
     def apply(self, activity_id: str) -> None:
         """一键报名。截止校验在服务端保存时才做，调用方先看 ActivityDetail.apply_blocker。"""
