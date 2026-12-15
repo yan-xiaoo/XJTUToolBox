@@ -15,9 +15,11 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 # 去除广告 (静默导入业务逻辑)
 with contextlib.redirect_stdout(None):
+    from qfluentwidgets import InfoBar
     from app.main_window import MainWindow, MacReopenFilter
     from app.ctrl_c import install_ctrl_c_handler
     from app.utils import accounts, cfg, logger
+    from app.utils.account_storage import AccountFileKeyMissing
     from app.utils.single_app import SingleApplication
     from app.utils.linux_compat import apply_linux_env_patches, apply_wayland_menu_tooltip_patch
 
@@ -91,7 +93,13 @@ if __name__ == '__main__':
         cfg.version = Version(str(NSBundle.mainBundle().objectForInfoDictionaryKey_('CFBundleShortVersionString')))
 
     apply_wayland_menu_tooltip_patch(app.platformName())
+    account_storage_warning = accounts.initialize_storage()
     window = MainWindow()
+    accounts.accountFileKeyMissing.connect(window.setting_interface.promptMissingAccountKey, Qt.QueuedConnection)
+    if isinstance(account_storage_warning, AccountFileKeyMissing):
+        QTimer.singleShot(0, window.setting_interface.promptMissingAccountKey)
+    elif account_storage_warning is not None:
+        InfoBar.warning("账户存储", str(account_storage_warning), duration=-1, isClosable=True, parent=window)
     ctrl_c_controller = install_ctrl_c_handler(app)
 
     # 将窗口的控制权交给单例管理器
