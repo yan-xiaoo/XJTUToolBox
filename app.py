@@ -21,7 +21,7 @@ with contextlib.redirect_stdout(None):
     from app.utils import accounts, cfg, logger
     from app.utils.account_storage import AccountFileKeyMissing
     from app.utils.single_app import SingleApplication
-    from app.utils.linux_compat import apply_linux_env_patches
+    from app.utils.linux_compat import apply_linux_env_patches, apply_wayland_menu_tooltip_patch
 
 # Linux 原生体验与打包兼容性修正层
 apply_linux_env_patches()
@@ -92,6 +92,7 @@ if __name__ == '__main__':
         from packaging.version import Version
         cfg.version = Version(str(NSBundle.mainBundle().objectForInfoDictionaryKey_('CFBundleShortVersionString')))
 
+    apply_wayland_menu_tooltip_patch(app.platformName())
     account_storage_warning = accounts.initialize_storage()
     window = MainWindow()
     accounts.accountFileKeyMissing.connect(window.setting_interface.promptMissingAccountKey, Qt.QueuedConnection)
