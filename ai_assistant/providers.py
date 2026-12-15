@@ -64,6 +64,7 @@ class ChatMessage:
     content: str = ""
     tool_calls: tuple["ToolCall", ...] = ()
     tool_call_id: str = ""
+    reasoning_content: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,7 @@ class ChatResult:
     input_tokens: int | None = None
     output_tokens: int | None = None
     tool_calls: tuple[ToolCall, ...] = ()
+    reasoning_content: str | None = None
 
 
 class AIProviderError(RuntimeError):
@@ -169,7 +171,7 @@ def validate_messages(messages: Sequence[ChatMessage]) -> list[ChatMessage]:
             continue
         if len(content) > 200_000:
             raise ValueError("单条消息过长")
-        result.append(ChatMessage(message.role, content, calls, call_id))
+        result.append(ChatMessage(message.role, content, calls, call_id, message.reasoning_content))
     if not result or not any(one.role == "user" for one in result):
         raise ValueError("对话中至少需要一条用户消息")
     return result
@@ -326,6 +328,7 @@ class AIClient:
         tool_calls = tuple(_openai_tool_call(one) for one in response_message.get("tool_calls") or [])
         if not text and not tool_calls:
             raise AIProviderError("empty_response", "AI 服务返回了空内容")
+        reasoning = response_message.get("reasoning_content") if tool_calls else None
         usage = data.get("usage") or {}
         return ChatResult(
             text=text,
@@ -334,6 +337,7 @@ class AIClient:
             input_tokens=_optional_int(usage.get("prompt_tokens")),
             output_tokens=_optional_int(usage.get("completion_tokens")),
             tool_calls=tool_calls,
+            reasoning_content=reasoning if isinstance(reasoning, str) else None,
         )
 
     def _anthropic(
@@ -485,6 +489,8 @@ def _openai_message(message: ChatMessage) -> dict[str, object]:
     payload: dict[str, object] = {"role": message.role, "content": message.content}
     if message.role == "assistant" and message.tool_calls:
         payload["content"] = message.content or None
+        if message.reasoning_content is not None:
+            payload["reasoning_content"] = message.reasoning_content
         payload["tool_calls"] = [
             {
                 "id": call.id,
