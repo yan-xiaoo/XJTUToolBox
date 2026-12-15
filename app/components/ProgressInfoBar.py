@@ -352,7 +352,7 @@ class ProgressInfoBar(QFrame):
     def onCloseButtonClicked(self):
         self.closeButton.setEnabled(False)
         if self.thread_ is not None:
-            self.contentLabel.setText(self.tr("正在停止..."))
+            self.onMessageChange(self.tr("正在停止..."))
             if not self.stopped:
                 self.dead_time_start = time.time()
                 self.closedSignal.emit()
@@ -376,10 +376,12 @@ class ProgressInfoBar(QFrame):
 
     @pyqtSlot(str)
     def onTitleChange(self, text: str):
+        self.title = text
         self.titleLabel.setText(text)
 
     @pyqtSlot(str)
     def onMessageChange(self, text: str):
+        self.content = text
         self.contentLabel.setText(text)
 
     @pyqtSlot(int)
@@ -399,10 +401,9 @@ class ProgressInfoBar(QFrame):
             self.timer.stop()
             # 结束判定统一由 onThreadExited（QThread.finished）负责
             return
-        if self.thread_.cooperative_stop_only:
-            return
         # 如果已经发送了停止请求，且超过了设定的时间线程仍然没有退出，强制终止线程
-        if self.stopped and time.time() - self.dead_time_start > self.thread_dead_time:
+        if (self.stopped and not self.thread_.cooperative_stop_only
+                and time.time() - self.dead_time_start > self.thread_dead_time):
             logger.warning(f"{str(self.thread_)} 线程强制退出")
             self.thread_.terminate()
             self.thread_.wait()
@@ -411,6 +412,7 @@ class ProgressInfoBar(QFrame):
 
 
 class ProgressBarThread(QThread):
+    # Resource-owning coordinators must finish their own cleanup on cancellation.
     cooperative_stop_only = False
 
     def __init__(self, parent=None):
