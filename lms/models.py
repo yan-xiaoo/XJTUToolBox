@@ -337,6 +337,8 @@ class LMSActivity(TypedDict, total=False):
     replay_code: NotRequired[Optional[LMSReplayCode]]
     # 回放视频列表（通过 replay_code 进一步请求获取）
     replay_videos: NotRequired[List["LMSReplayVideo"]]
+    # 仅在 RMS 返回业务错误时保留非零错误码，正常无回放时不设置。
+    replay_error: NotRequired[int]
     # 回放视频的下载链接列表
     replay_download_urls: NotRequired[List[str]]
     # 回放视频的数量
@@ -432,9 +434,9 @@ class LMSReplayVideo(TypedDict):
     # 视频的 MIME 类型，如 "video/mp4"
     play_type: str
     # 视频的下载地址
-    download_url: str
+    download_url: Optional[str]
     # 视频的在线播放地址
-    play_url: str
+    play_url: Optional[str]
     # 似乎是一个用于请求视频播放地址的 key，但具体用途不清楚
     file_key: str
     # 视频的大小，单位为字节
