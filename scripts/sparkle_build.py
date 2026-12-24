@@ -84,6 +84,8 @@ def package_dmg(destination: Path) -> None:
         destination.unlink()
     subprocess.run([
         "create-dmg", "--volname", "XJTUToolBox",
+        # MINIMUM_MACOS 为 14.0，原生支持压缩率更高的 LZFSE (ULFO) 格式。
+        "--format", "ULFO",
         "--background", str(ROOT / "assets/icons/dmg_background@2x.png"),
         "--window-size", "600", "430", "--icon-size", "128",
         "--icon", "XJTUToolbox.app", "147", "250", "--hide-extension", "XJTUToolbox.app",

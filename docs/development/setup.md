@@ -60,7 +60,7 @@ python app.py
 
 1.  安装开发依赖
 
-    PyInstaller 是开发依赖，Pillow 是运行时依赖。通过以下命令安装：
+    PyInstaller 与 Pillow 均为开发/打包依赖。通过以下命令安装：
 
     ```bash
     uv sync --dev
