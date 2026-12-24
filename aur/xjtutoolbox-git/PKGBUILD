@@ -27,7 +27,6 @@ depends=(
     'python-lxml'
     'python-pillow>=13.0.0'
     'python-keyring'
-    'python-numpy'
     'python-icalendar'
     'python-peewee'
     'python-tqdm'

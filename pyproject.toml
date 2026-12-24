@@ -36,8 +36,6 @@ dependencies = [
     "pyobjus>=1.2.4; sys_platform == 'darwin'",
     "pyobjc-framework-Cocoa>=11,<13; sys_platform == 'darwin'",
     "urllib3>=2.8.0",
-    "pillow>=13.0.0",
-    "numpy>=2.2,<3",
     "typing-extensions>=4.0.0",
 ]
 
@@ -57,6 +55,8 @@ required-environments = [
 
 [dependency-groups]
 dev = [
+    # 仅用于打包阶段图标格式转换及 ARM64 CI 探测，运行时无需打入包内
+    "pillow>=13.0.0",
     "pyinstaller>=6.17.0",
     "pyqt5-stubs>=5.15",
     # cryptography 49 起停止支持 32 位 Windows。
