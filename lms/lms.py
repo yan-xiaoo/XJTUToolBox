@@ -313,7 +313,7 @@ class LMSUtil:
         if isinstance(error, Mapping):
             code = error.get("code")
             if isinstance(code, int) and code != 0:
-                raise ValueError(f"embed-token exchange failed: code={code}, message={error.get('message')!r}")
+                raise ValueError(f"embed-token exchange failed: code={code}")
 
         rms_token = data.get("data")
         if isinstance(rms_token, str) and rms_token:
@@ -370,25 +370,23 @@ class LMSUtil:
             raise ValueError("Unexpected replay videos response: expected object.")
         return self._extract_replay_videos(data)
 
-    def _get_replay_video_list(
+    def _get_cached_replay_videos(
         self,
         replay_code: LMSReplayCode,
         *,
         lesson_activity_id: int | None = None,
         token: str | None = None,
         timeout: float | tuple[float, float] | None = None,
-    ) -> list[LMSReplayVideo]:
-        """
-        获取回放视频列表（`lesson_videos`）。
-        """
+    ) -> LMSReplayVideosResponse:
+        """仅缓存成功获取的列表，保留业务错误与正常空列表的区别。"""
         normalized_replay_code = self._normalize_replay_code(replay_code)
         if normalized_replay_code is None:
-            return []
+            return {"lesson_videos": [], "error": None}
 
         # 如果可以，则使用缓存信息，避免重复请求和解析
         cached = self._replay_video_cache.get(normalized_replay_code)
         if cached is not None:
-            return list(cached)
+            return {"lesson_videos": list(cached), "error": None}
 
         data = self._get_replay_videos(
             normalized_replay_code,
@@ -396,20 +394,9 @@ class LMSUtil:
             token=token,
             timeout=timeout,
         )
-        if isinstance(data.get("error"), Mapping):
-            return []
-
-        videos = data.get("lesson_videos", [])
-        if not isinstance(videos, list):
-            return []
-
-        result = []
-        for one in videos:
-            if isinstance(one, dict):
-                result.append(one)
-
-        self._replay_video_cache[normalized_replay_code] = list(result)
-        return result
+        if data["error"] is None:
+            self._replay_video_cache[normalized_replay_code] = list(data["lesson_videos"])
+        return data
 
     @staticmethod
     def _extract_course_summary(course: Mapping[str, Any]) -> Optional[LMSCourseSummary]:
@@ -667,7 +654,10 @@ class LMSUtil:
             replay_download_urls: list[str] = []
             lesson_activity_id = self._coerce_int(activity_detail.get("id"))
             if replay_code:
-                replay_videos = self._get_replay_video_list(replay_code, lesson_activity_id=lesson_activity_id)
+                replay = self._get_cached_replay_videos(replay_code, lesson_activity_id=lesson_activity_id)
+                if replay["error"] is not None:
+                    common["replay_error"] = replay["error"]["code"]
+                replay_videos = replay["lesson_videos"]
                 replay_download_urls = [
                     url
                     for one in replay_videos
@@ -805,61 +795,46 @@ class LMSUtil:
                     "mute": video["mute"],
                     "is_best_audio": video["is_best_audio"],
                     "play_type": video["play_type"],
-                    "download_url": video["download_url"],
+                    "download_url": video.get("download_url"),
                     "file_key": video["file_key"],
-                    "play_url": video["play_url"],
+                    "play_url": video.get("play_url"),
                     "size": video["size"],
                 }
-        except KeyError:
-            raise ValueError(f"Missing required replay video fields in: {video!r}")
+        except KeyError as exc:
+            raise ValueError(f"Missing required replay video field: {exc.args[0]}") from None
 
         return result
 
     def _extract_replay_videos(self, replay_videos_data: Mapping[str, Any]) -> LMSReplayVideosResponse:
-        error_obj: Mapping[str, Any] | None = None
-        top_error = replay_videos_data.get("error")
-        if isinstance(top_error, Mapping):
-            error_obj = top_error
-        else:
-            data_obj = replay_videos_data.get("data")
-            if isinstance(data_obj, Mapping):
-                nested_error = data_obj.get("error")
-                if isinstance(nested_error, Mapping):
-                    error_obj = nested_error
-
-        if error_obj is not None:
-            # 出现错误，此时汇报错误信息并返回空视频列表。
-            code_raw = error_obj.get("code")
-            code: Optional[int] = self._coerce_int(code_raw)
-
-            if code is not None and code != 0:
+        # 外层请求成功时，data 仍可能包含非零业务错误。
+        data = replay_videos_data.get("data")
+        for payload in (replay_videos_data, data):
+            if not isinstance(payload, Mapping):
+                continue
+            error_obj = payload.get("error")
+            if not isinstance(error_obj, Mapping):
+                continue
+            code = error_obj.get("code")
+            if isinstance(code, str) and re.fullmatch(r"[+-]?\d+", code.strip()):
+                code = int(code)
+            if isinstance(code, int) and code != 0:
                 error: LMSReplayError = {
                     "code": code,
                     "message": error_obj.get("message", ""),
                     "status": error_obj.get("status", ""),
                     "details": error_obj.get("details", {}),
                 }
-                result: LMSReplayVideosResponse = \
-                {
-                    "error": error,
-                    "lesson_videos": []
-                }
-                return result
+                return {"error": error, "lesson_videos": []}
 
         lesson_videos_raw = replay_videos_data.get("lesson_videos", [])
+        if (not lesson_videos_raw or not isinstance(lesson_videos_raw, list)) and isinstance(data, Mapping):
+            lesson_videos_raw = data.get("lesson_videos", lesson_videos_raw)
         if not isinstance(lesson_videos_raw, list):
-            lesson_videos_raw = []
-
-        if not lesson_videos_raw:
-            data = replay_videos_data.get("data")
-            if isinstance(data, Mapping):
-                nested = data.get("lesson_videos", [])
-                if isinstance(nested, list):
-                    lesson_videos_raw = nested
-
+            raise ValueError("Unexpected lesson_videos: expected a list.")
         lesson_videos = [self._extract_replay_video(one) for one in lesson_videos_raw if isinstance(one, Mapping)]
-        result: LMSReplayVideosResponse = {"lesson_videos": lesson_videos, "error": None}
-        return result
+        if lesson_videos_raw and not lesson_videos:
+            raise ValueError("Unexpected lesson_videos: no valid video records.")
+        return {"lesson_videos": lesson_videos, "error": None}
 
     def _get_json(self, url: str, **kwargs: Any) -> dict[str, Any] | list[Any]:
         """

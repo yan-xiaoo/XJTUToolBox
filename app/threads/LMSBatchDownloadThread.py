@@ -81,7 +81,8 @@ class LMSBatchDownloadThread(ProgressBarThread):
     def __init__(self, selected_activities, activity_type, account,
                  target_dir, layout_mode,
                  download_uploads=True, download_submissions=True, download_marked=False,
-                 parent=None, *, archive=False, course_name=""):
+                 parent=None, *, archive=False, course_name="",
+                 download_encoder=True, download_instructor=True):
         """初始化批量下载线程。
 
         :param selected_activities: 用户选中的活动字典列表。
@@ -93,6 +94,8 @@ class LMSBatchDownloadThread(ProgressBarThread):
         :param download_submissions: 是否下载提交附件。
         :param download_marked: 是否下载批阅附件。
         :param parent: 父级控件。
+        :param download_encoder: 是否下载课程回放的电脑内录。
+        :param download_instructor: 是否下载课程回放的教室录像。
         """
         super().__init__(parent)
         self._selected_activities = [dict(a) for a in selected_activities if isinstance(a, dict)]
@@ -103,6 +106,10 @@ class LMSBatchDownloadThread(ProgressBarThread):
         self._download_uploads = download_uploads
         self._download_submissions = download_submissions
         self._download_marked = download_marked
+        self._download_encoder = bool(download_encoder)
+        self._download_instructor = bool(download_instructor)
+        self._replay_no_match = False
+        self._replay_collection_failed = False
         self._archive_enabled = archive
         self._course_name = course_name
         self._archive = None
@@ -116,6 +123,16 @@ class LMSBatchDownloadThread(ProgressBarThread):
         self._fail_count = 0
         self._total_jobs = 0
         self._completed_jobs = 0
+
+    @property
+    def replay_no_match(self) -> bool:
+        """课程回放采集正常，但没有匹配所选类型的视频。"""
+        return self._replay_no_match
+
+    @property
+    def replay_collection_failed(self) -> bool:
+        """课程回放采集有异常，可能仍有其他视频下载成功。"""
+        return self._replay_collection_failed
 
     def _ensure_login(self) -> bool:
         """后台线程内登录，失败时 emit error 并返回 False。"""
@@ -170,6 +187,11 @@ class LMSBatchDownloadThread(ProgressBarThread):
             self.error.emit(self.tr("归档清单保存失败"), self.tr("下载文件仍保留在目标目录，请检查磁盘空间与权限"))
 
     def _run_batch(self):
+        is_lesson = self._activity_type == ActivityType.LESSON.value
+        if is_lesson and not (self._download_encoder or self._download_instructor):
+            self.allCompleted.emit(0, 0)
+            self.hasFinished.emit()
+            return
         if not self._ensure_login():
             self.canceled.emit()
             return
@@ -187,8 +209,10 @@ class LMSBatchDownloadThread(ProgressBarThread):
             self.canceled.emit()
             return
         if not files:
+            self._replay_no_match = is_lesson and bool(self._selected_activities) and not self.replay_collection_failed
             self._save_archive("partial" if self._archive and self._archive.data["collection_failures"] else "complete")
-            self.messageChanged.emit(self.tr("没有找到可下载的文件"))
+            self.messageChanged.emit(self.tr("获取课程回放失败") if self.replay_collection_failed
+                                     else self.tr("没有找到可下载的文件"))
             self.allCompleted.emit(0, 0)
             self.hasFinished.emit()
             return
@@ -197,6 +221,12 @@ class LMSBatchDownloadThread(ProgressBarThread):
         self._download_all(files)
 
     # ──────────── Phase 1: 收集 ────────────
+
+    def _record_collection_failure(self, activity_id, reason, **details):
+        if self._activity_type == ActivityType.LESSON.value:
+            self._replay_collection_failed = True
+        if self._archive:
+            self._archive.data["collection_failures"].append({"id": activity_id, "reason": reason, **details})
 
     def _collect_all(self) -> list:
         """遍历选中活动，逐一获取详情并收集附件文件列表。"""
@@ -213,8 +243,7 @@ class LMSBatchDownloadThread(ProgressBarThread):
 
             activity_id = activity.get("id")
             if not isinstance(activity_id, int):
-                if self._archive:
-                    self._archive.data["collection_failures"].append({"id": None, "reason": "invalid_activity"})
+                self._record_collection_failure(None, "invalid_activity")
                 continue
             activity_title = str(activity.get("title") or "-")
             act_type = str(activity.get("type") or "")
@@ -227,14 +256,12 @@ class LMSBatchDownloadThread(ProgressBarThread):
             try:
                 detail = self._util.get_activity_detail(activity_id)
             except Exception as e:
-                if self._archive:
-                    self._archive.data["collection_failures"].append({"id": activity_id, "reason": "detail_unavailable"})
+                self._record_collection_failure(activity_id, "detail_unavailable")
                 logger.exception("获取活动详情失败 activity_id=%s", activity_id)
                 self.messageChanged.emit(self.tr("跳过「{0}」：{1}").format(activity_title, str(e)))
                 continue
             if not isinstance(detail, dict):
-                if self._archive:
-                    self._archive.data["collection_failures"].append({"id": activity_id, "reason": "invalid_detail"})
+                self._record_collection_failure(activity_id, "invalid_detail")
                 continue
             needs_activity_suffix = self._archive is not None or (
                 self._layout_mode == "hierarchical" and (
@@ -260,7 +287,7 @@ class LMSBatchDownloadThread(ProgressBarThread):
                     suffix = f"_{activity_id}_{counter}"
                 activity_directories[_path_key(safe_title)] = activity_id
 
-            failures = [] if self._archive else None
+            failures = []
             if act_type == ActivityType.HOMEWORK.value:
                 if self._download_uploads:
                     self._collect_uploads(files, detail, safe_title, activity_title, failures)
@@ -272,13 +299,15 @@ class LMSBatchDownloadThread(ProgressBarThread):
             elif act_type == ActivityType.MATERIAL.value:
                 self._collect_uploads(files, detail, safe_title, activity_title, failures)
             elif act_type == ActivityType.LESSON.value:
-                self._collect_replay_videos(files, detail, safe_title, activity_title, failures)
-            elif self._archive:
-                self._archive.data["collection_failures"].append({"id": activity_id, "reason": "unsupported_activity_type"})
+                self._collect_replay_videos(
+                    files, detail, safe_title, activity_title, failures,
+                    download_encoder=self._download_encoder, download_instructor=self._download_instructor,
+                )
+            else:
+                self._record_collection_failure(activity_id, "unsupported_activity_type")
 
-            if failures:
-                self._archive.data["collection_failures"].extend(
-                    {"id": activity_id, **failure} for failure in failures)
+            for failure in failures:
+                self._record_collection_failure(activity_id, **failure)
 
         return files
 
@@ -404,13 +433,28 @@ class LMSBatchDownloadThread(ProgressBarThread):
                 files.append((url, f"批阅_{fn}", f"{activity_title}_批阅_{fn}", safe_title))
 
     @staticmethod
-    def _collect_replay_videos(files, detail, safe_title, activity_title, failures=None):
+    def _collect_replay_videos(files, detail, safe_title, activity_title, failures=None, *,
+                               download_encoder: bool = True, download_instructor: bool = True):
+        if not (download_encoder or download_instructor):
+            return
+        if detail.get("replay_error"):
+            LMSBatchDownloadThread._collection_failure(failures, "replay", "replay_unavailable")
+            return
+
+        # 全选时保留旧版下载全部流的行为，包括尚未识别的标签。
+        required_label = None
+        if download_encoder != download_instructor:
+            required_label = "ENCODER" if download_encoder else "INSTRUCTOR"
+
         for video in LMSBatchDownloadThread._attachment_items(detail.get("replay_videos"), failures, "replay"):
+            raw_label = str(video.get("label") or "").strip()
+            if required_label is not None and raw_label != required_label:
+                continue
             url = LMSBatchDownloadThread._attachment_url(
                 video, ("download_url", "play_url"), failures, "replay")
             if url is None:
                 continue
-            label = format_replay_video_label(video.get("label"))
+            label = format_replay_video_label(raw_label)
             fn = f"{label}_{common_format_size(video.get('size', 0))}.mp4"
             files.append((url, fn, f"{activity_title}_{label}", safe_title))
 

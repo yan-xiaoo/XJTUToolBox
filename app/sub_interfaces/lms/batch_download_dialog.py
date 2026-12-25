@@ -1,9 +1,10 @@
 from typing import Optional
 
 from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout, QWidget, QFileDialog, QButtonGroup
-from qfluentwidgets import MessageBoxBase, BodyLabel, StrongBodyLabel, RadioButton, \
-    CheckBox, PushButton, PrimaryPushButton, FluentIcon, LineEdit
+from qfluentwidgets import MessageBoxBase, BodyLabel, StrongBodyLabel, CaptionLabel, RadioButton, \
+    CheckBox, PushButton, FluentIcon, LineEdit
 
 from lms.models import ActivityType
 
@@ -39,10 +40,13 @@ class LMSBatchDownloadDialog(MessageBoxBase):
         self.download_uploads = True
         self.download_submissions = True
         self.download_marked = False
+        self.download_encoder = True
+        self.download_instructor = True
         self.archive = False
 
         self.setupUI(total_count)
         self._connectSignals()
+        self._updateReplayValidation()
 
     def setupUI(self, total_count: int):
         """构建对话框内容。"""
@@ -80,18 +84,30 @@ class LMSBatchDownloadDialog(MessageBoxBase):
         self.dirLayout.addWidget(self.dirEdit, stretch=1)
         self.dirLayout.addWidget(self.dirButton)
 
-        # ---- 下载内容选项（仅对作业生效） ----
+        # ---- 下载内容选项 ----
         is_homework = self.activity_type == ActivityType.HOMEWORK.value
+        is_lesson = self.activity_type == ActivityType.LESSON.value
         self.optionLabel = StrongBodyLabel(self.tr("下载内容"), self.contentWidget)
+        self.optionLabel.setVisible(is_homework or is_lesson)
+
         self.uploadCheck = CheckBox(self.tr("作业附件"), self.contentWidget)
         self.submissionCheck = CheckBox(self.tr("提交附件"), self.contentWidget)
         self.markedCheck = CheckBox(self.tr("批阅附件"), self.contentWidget)
         self.uploadCheck.setChecked(True)
         self.submissionCheck.setChecked(True)
-        self.optionLabel.setVisible(is_homework)
         self.uploadCheck.setVisible(is_homework)
         self.submissionCheck.setVisible(is_homework)
         self.markedCheck.setVisible(is_homework)
+
+        self.encoderCheck = CheckBox(self.tr("电脑内录"), self.contentWidget)
+        self.instructorCheck = CheckBox(self.tr("教室录像"), self.contentWidget)
+        self.encoderCheck.setChecked(self.download_encoder)
+        self.instructorCheck.setChecked(self.download_instructor)
+        self.encoderCheck.setVisible(is_lesson)
+        self.instructorCheck.setVisible(is_lesson)
+        self.replayHintLabel = CaptionLabel(self.tr("请至少选择一种视频类型"), self.contentWidget)
+        self.replayHintLabel.setTextColor(QColor(255, 0, 0), QColor(255, 0, 0))
+        self.replayHintLabel.setVisible(False)
 
         # ---- 组装 ----
         self.content_layout.addWidget(self.summaryLabel)
@@ -108,12 +124,17 @@ class LMSBatchDownloadDialog(MessageBoxBase):
         self.archiveCheck.setToolTip(self.tr("仅归档当前选中的活动；清单记录成功、失败和取消，不包含登录凭据或下载链接"))
         self.content_layout.addWidget(self.archiveCheck)
 
-        if is_homework:
+        if is_homework or is_lesson:
             self.content_layout.addSpacing(12)
             self.content_layout.addWidget(self.optionLabel)
+        if is_homework:
             self.content_layout.addWidget(self.uploadCheck)
             self.content_layout.addWidget(self.submissionCheck)
             self.content_layout.addWidget(self.markedCheck)
+        elif is_lesson:
+            self.content_layout.addWidget(self.encoderCheck)
+            self.content_layout.addWidget(self.instructorCheck)
+            self.content_layout.addWidget(self.replayHintLabel)
 
         self.viewLayout.addWidget(self.contentWidget)
         self.viewLayout.setSpacing(0)
@@ -136,15 +157,25 @@ class LMSBatchDownloadDialog(MessageBoxBase):
         self.uploadCheck.stateChanged.connect(self._onCheckChanged)
         self.submissionCheck.stateChanged.connect(self._onCheckChanged)
         self.markedCheck.stateChanged.connect(self._onCheckChanged)
+        self.encoderCheck.stateChanged.connect(self._onCheckChanged)
+        self.instructorCheck.stateChanged.connect(self._onCheckChanged)
         self.archiveCheck.stateChanged.connect(self._onCheckChanged)
 
+    def _updateReplayValidation(self) -> bool:
+        if self.activity_type != ActivityType.LESSON.value:
+            return True
+        has_selection = self.download_encoder or self.download_instructor
+        self.replayHintLabel.setVisible(not has_selection)
+        self.yesButton.setEnabled(has_selection)
+        return has_selection
+
     def validate(self) -> bool:
-        """确认前校验：必须选择目标目录。"""
+        """确认前校验：必须选择目标目录，课程回放至少选择一种视频类型。"""
         if not self.target_dir:
             self.dirEdit.setError(True)
             self.dirEdit.setFocus()
             return False
-        return True
+        return self._updateReplayValidation()
 
     def _onLocationChanged(self, mode: str):
         self.layout_mode = mode
@@ -164,4 +195,7 @@ class LMSBatchDownloadDialog(MessageBoxBase):
         self.download_uploads = self.uploadCheck.isChecked()
         self.download_submissions = self.submissionCheck.isChecked()
         self.download_marked = self.markedCheck.isChecked()
+        self.download_encoder = self.encoderCheck.isChecked()
+        self.download_instructor = self.instructorCheck.isChecked()
         self.archive = self.archiveCheck.isChecked()
+        self._updateReplayValidation()

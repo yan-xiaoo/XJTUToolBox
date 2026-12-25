@@ -1096,6 +1096,8 @@ class LMSInterface(ScrollArea):
             download_uploads=dialog.download_uploads,
             download_submissions=dialog.download_submissions,
             download_marked=dialog.download_marked,
+            download_encoder=dialog.download_encoder,
+            download_instructor=dialog.download_instructor,
             archive=dialog.archive,
             course_name=self.selected_course_name,
             parent=self,
@@ -1129,6 +1131,13 @@ class LMSInterface(ScrollArea):
     def _onBatchArchiveSaved(self, path: str, status: str):
         """显示归档结果和清单路径。"""
         if status == "complete":
+            batch = self.sender()
+            if isinstance(batch, LMSBatchDownloadThread) and batch.replay_no_match:
+                self._showBatchNotice(
+                    self.tr("没有找到符合所选类型的回放视频"),
+                    self.tr("归档清单已保存到：{0}").format(path),
+                )
+                return
             self.success(
                 self.tr("归档清单已保存"),
                 path,
@@ -1142,14 +1151,19 @@ class LMSInterface(ScrollArea):
             "cancelled": self.tr("归档已取消，请查看清单"),
             "failed": self.tr("归档失败，请查看清单"),
         }
+        self._showBatchNotice(titles[status], path, warning=True)
+
+    def _showBatchNotice(self, title: str, message: str, *, warning: bool = False):
+        """保留批量下载结果提示，避免进度条关闭时丢失说明。"""
         if self._onlyNotice is not None:
             try:
                 self._onlyNotice.close()
             except RuntimeError:
                 self._onlyNotice = None
-        self._onlyNotice = InfoBar.warning(
-            titles[status],
-            path,
+        show = InfoBar.warning if warning else InfoBar.info
+        self._onlyNotice = show(
+            title,
+            message,
             duration=8000 if self.window().isActiveWindow() else -1,
             position=InfoBarPosition.TOP_RIGHT,
             parent=self,
@@ -1159,6 +1173,16 @@ class LMSInterface(ScrollArea):
     def _onBatchDownloadFinished(self, success: int, fail: int):
         """批量下载全部完成回调。"""
         total = success + fail
+        batch = self.sender()
+        if isinstance(batch, LMSBatchDownloadThread):
+            if batch.replay_collection_failed:
+                message = (self.tr("成功下载 {0} 个文件，下载失败 {1} 个").format(success, fail)
+                           if total else self.tr("未能获取回放信息或下载链接，请稍后重试"))
+                self._showBatchNotice(self.tr("部分回放信息获取失败"), message, warning=True)
+                return
+            if batch.replay_no_match:
+                self._showBatchNotice(self.tr("批量下载"), self.tr("没有找到符合所选类型的回放视频"))
+                return
         if fail > 0:
             self.success(
                 self.tr("批量下载完成"),
