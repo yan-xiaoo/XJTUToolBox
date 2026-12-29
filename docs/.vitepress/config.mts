@@ -165,6 +165,7 @@ export default withMermaid(defineConfig({
             { text: '通知查询', link: '/tutorial/notice' },
             { text: '定时查询', link: '/tutorial/scheduled-event' },
             { text: '空闲教室', link: '/tutorial/empty-room' },
+            { text: '本地 MCP 服务', link: '/tutorial/mcp' },
             { text: '设置', link: '/tutorial/setting' },
           ]
         }

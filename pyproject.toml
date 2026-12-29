@@ -55,6 +55,7 @@ required-environments = [
 
 [dependency-groups]
 dev = [
+    {include-group = "mcp"},
     # 仅用于打包阶段图标格式转换及 ARM64 CI 探测，运行时无需打入包内
     "pillow>=13.0.0",
     "pyinstaller>=6.17.0",
@@ -62,4 +63,9 @@ dev = [
     # cryptography 49 起停止支持 32 位 Windows。
     "cryptography>=50,<51; sys_platform != 'win32' or platform_machine != 'x86'",
     "cryptography>=48.0.1,<49; sys_platform == 'win32' and platform_machine == 'x86'",
+]
+mcp = [
+    "mcp>=2.4.1,<3",
+    "platformdirs~=4.3.6",
+    "pydantic>=2.12,<3",
 ]
