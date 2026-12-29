@@ -116,7 +116,45 @@ class MacReopenFilter(QObject):
         return False
 
 
-class MainWindow(MSFluentWindow):
+if sys.platform == "darwin":
+    import math
+    import Cocoa
+    import objc
+
+    class _MainWindowBase(MSFluentWindow):
+        """Extend content underneath system-managed macOS window controls."""
+
+        def _hideSystemTitleBar(self, showButton=False):
+            window = objc.objc_object(c_void_p=int(self.winId())).window()
+            window.setStyleMask_(window.styleMask() | Cocoa.NSFullSizeContentViewWindowMask)
+            window.setTitlebarAppearsTransparent_(True)
+            window.setTitleVisibility_(Cocoa.NSWindowTitleHidden)
+            window.setMovable_(True)
+            window.setMovableByWindowBackground_(False)
+            self.setSystemTitleBarButtonVisible(showButton)
+
+        def _updateSystemButtonRect(self):
+            # AppKit owns the traffic-light positions; reserve its titlebar area.
+            if not hasattr(self, "hBoxLayout"):
+                return
+            window = objc.objc_object(c_void_p=int(self.winId())).window()
+            content = window.contentView().frame()
+            safe = window.contentLayoutRect()
+            top = max(0, math.ceil(Cocoa.NSMaxY(content) - Cocoa.NSMaxY(safe)))
+            margins = self.hBoxLayout.contentsMargins()
+            if margins.top() != top:
+                margins.setTop(top)
+                self.hBoxLayout.setContentsMargins(margins)
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.titleBar.hide()
+            self._updateSystemButtonRect()
+else:
+    _MainWindowBase = MSFluentWindow
+
+
+class MainWindow(_MainWindowBase):
     # QThread 等子线程里触发的未处理异常，经此信号排队回主线程后再弹窗
     unhandledException = pyqtSignal(str)
     def __init__(self, parent=None):
