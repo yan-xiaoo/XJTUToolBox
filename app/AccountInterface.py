@@ -1,6 +1,6 @@
 from PyQt5.QtCore import Qt, QPoint, pyqtSlot, pyqtSignal
 from PyQt5.QtGui import QIcon
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel
+from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel
 from qfluentwidgets import ScrollArea, TitleLabel, VBoxLayout, StrongBodyLabel, BodyLabel, SubtitleLabel, LineEdit, \
     CardWidget, IconWidget, CaptionLabel, PushButton, TransparentToolButton, FluentIcon, RoundMenu, Action, MessageBox, \
     MessageBoxBase, InfoBar, isDarkTheme, PrimaryPushButton
@@ -187,12 +187,14 @@ class AccountCard(CardWidget):
         self.deleteAvatarAction = Action(FluentIcon.DELETE, self.tr("移除头像"), self)
         self.deleteAvatarAction.setEnabled(account.avatar_exists())
         self.editPasswordAction = Action(FluentIcon.LABEL, self.tr('修改密码'), self)
+        self.copyUuidAction = Action(FluentIcon.COPY, self.tr("复制账户 UUID（MCP）"), self)
         self.deleteAction = Action(FluentIcon.DELETE, self.tr('删除'), self)
 
         self.editAction.triggered.connect(self._onEditAccountNameClicked)
         self.editAvatarAction.triggered.connect(self._onEditAccountAvatarClicked)
         self.deleteAvatarAction.triggered.connect(self._onRemoveAvatarClicked)
         self.editPasswordAction.triggered.connect(self._onEditAccountPasswordClicked)
+        self.copyUuidAction.triggered.connect(self._copyAccountUuid)
         self.deleteAction.triggered.connect(self._onDeleteAccountClicked)
 
         self.menu = RoundMenu(parent=self)
@@ -200,6 +202,7 @@ class AccountCard(CardWidget):
         self.menu.addAction(self.editAvatarAction)
         self.menu.addAction(self.deleteAvatarAction)
         self.menu.addAction(self.editPasswordAction)
+        self.menu.addAction(self.copyUuidAction)
         self.menu.addAction(self.deleteAction)
 
         self.moreButton.setFixedSize(32, 32)
@@ -271,6 +274,10 @@ class AccountCard(CardWidget):
         self.main_window.login_interface.userNameEdit.setText(self.account.username)
         self.main_window.login_interface.loginSuccess.connect(self._onLoginFinish)
         self.main_window.login_interface.passwordEdit.setFocus()
+
+    def _copyAccountUuid(self):
+        QApplication.clipboard().setText(self.account.uuid)
+        InfoBar.success(self.tr("已复制账户 UUID"), self.tr("可用于配置本机 MCP 服务"), parent=self.window())
 
     def _onDeleteAccountClicked(self):
         box = MessageBox(self.tr("删除账户"), self.tr("确定要删除此账户吗？\n账户相关的缓存数据会被一同删除，无法恢复。"),
