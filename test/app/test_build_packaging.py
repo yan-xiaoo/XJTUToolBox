@@ -118,6 +118,18 @@ class TestBuildPackaging(unittest.TestCase):
             with self.subTest(drop=entry):
                 self.assertFalse(build.should_keep_binary(entry, "darwin"))
 
+    def test_macos_framework_filter_includes_metadata_and_symlinks(self) -> None:
+        for name in ("QtQuick", "QtQml", "QtQmlModels", "QtWebSockets", "QtCore", "QtPrintSupport"):
+            with self.subTest(framework=name):
+                prefix = f"PyQt5/Qt5/lib/{name}.framework"
+                keep = name in ("QtCore", "QtPrintSupport")
+                self.assertEqual(build.should_keep_binary(f"{prefix}/Versions/5/{name}", "darwin"), keep)
+                for path in (name, f"{prefix}/{name}", f"{prefix}/Resources", f"{prefix}/Versions/Current",
+                             f"{prefix}/Versions/5/Resources/Info.plist"):
+                    self.assertEqual(build.should_keep_data(path, "darwin"), keep, path)
+        self.assertTrue(build.should_keep_data("assets/QtQuick", "darwin"))
+        self.assertTrue(build.should_keep_data("QtQuick", "linux"))
+
     def test_should_keep_data(self) -> None:
         self.assertTrue(build.should_keep_data("PyQt5/Qt5/translations/qtbase_zh_CN.qm", "linux"))
         self.assertTrue(build.should_keep_data("assets/icons/main_icon.ico", "linux"))
