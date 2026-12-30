@@ -40,10 +40,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # Only the base revision is trusted. Never run a contributor's checkout with a write token.
+      # On pull_request_target, github.sha is the default-branch revision that owns
+      # this workflow. A PR's pre-merge base may not have the matching script yet.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: scripts/issue_links.py
           sparse-checkout-cone-mode: false

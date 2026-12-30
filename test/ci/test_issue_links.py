@@ -36,6 +36,13 @@ class TestIssueLinks(unittest.TestCase):
         self.assertEqual(links.closing_numbers(html.replace(url, url + "9", 1), REPO), [])
         self.assertEqual(links.closing_numbers(f"<blockquote>{html}</blockquote>", REPO), [])
 
+    def test_rendered_autolink_with_chinese_sentence_ending(self):
+        url = "https://github.com/example/toolbox/issues/8"
+        html = f'<p>修复，Closes <a href="{url}%E3%80%82">{url}。</a></p>'
+        self.assertEqual(links.closing_numbers(html, REPO), [8])
+        self.assertEqual(links.closing_numbers(html.replace("%E3%80%82", "/more"), REPO), [])
+        self.assertEqual(links.closing_numbers(html.replace(url, url + "9", 1), REPO), [])
+
     def test_github_keyword_forms(self):
         for word in ("close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"):
             with self.subTest(word=word):
@@ -97,7 +104,7 @@ class TestIssueLinks(unittest.TestCase):
         self.assertNotIn("issues: write", preview)
         self.assertIn("edited", preview)
         self.assertIn("github.event.pull_request.merged == true", close)
-        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", close)
+        self.assertIn("ref: ${{ github.sha }}", close)
         self.assertIn("sparse-checkout: scripts/issue_links.py", close)
         self.assertIn("persist-credentials: false", close)
         self.assertNotIn("pull_request.head", workflow)

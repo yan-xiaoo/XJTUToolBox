@@ -7,6 +7,13 @@ import re
 import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote
+
+
+ISSUE_LINK = re.compile(
+    r"(https://github\.com/[\w.-]+/[\w.-]+/issues/[1-9][0-9]{0,8})[。，；！？、：）】》]*",
+    re.I | re.ASCII,
+)
 
 
 class Prose(HTMLParser):
@@ -36,11 +43,11 @@ class Prose(HTMLParser):
             if tag == "a" and self.link:
                 href, label = self.link
                 self.link = None
-                # GitHub renders bare URLs as anchors even in plain Markdown mode.
-                if href == "".join(label) and re.fullmatch(
-                    r"https://github\.com/[\w.-]+/[\w.-]+/issues/[0-9]+", href, re.I | re.ASCII
-                ):
-                    self.parts.append(href)
+                # Bare URLs may include percent-encoded Chinese punctuation in the href.
+                visible = "".join(label)
+                link = ISSUE_LINK.fullmatch(visible)
+                if link and href and href.startswith(link[1]) and unquote(href) == visible:
+                    self.parts.append(link[1])
             self.parts.append("\0")
 
     def handle_data(self, data):
