@@ -1,0 +1,98 @@
+name: PR desktop builds
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: windows-x64, os: windows-latest }
+          - { target: linux-x64, os: ubuntu-22.04 }
+          - { target: linux-arm64, os: ubuntu-22.04-arm }
+          - { target: macos-arm64, os: macos-latest }
+          - { target: macos-intel, os: macos-15-intel }
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.3"
+          enable-cache: true
+
+      - name: Install Linux Qt runtime
+        if: matrix.target == 'linux-x64'
+        run: |
+          bash scripts/apt_install.sh libegl1 libgl1 libpulse-mainloop-glib0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 \
+            libgstreamer-gl1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
+      - name: Install Linux ARM64 dependencies
+        if: matrix.target == 'linux-arm64'
+        run: bash scripts/setup_linux_arm64_ci.sh
+      - name: Install locked dependencies
+        if: matrix.target != 'linux-arm64'
+        run: uv sync --locked --group dev
+      - name: Install create-dmg
+        if: runner.os == 'macOS'
+        run: brew install create-dmg
+
+      - name: Build desktop application
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          MACOS_BUILD_NUMBER: ${{ github.run_number }}
+          SPARKLE_TEST_BATCH: pr-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            # Only the bundle needs a well-formed public key. No update feed is published.
+            SPARKLE_PUBLIC_KEY=$(openssl rand -base64 32)
+            export SPARKLE_PUBLIC_KEY
+          fi
+          uv run --no-sync python build.py
+
+      - name: Verify macOS bundle and DMG
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict --verbose=2 dist/XJTUToolbox.app
+          uv run --no-sync python -c "from pathlib import Path; from scripts.sparkle_build import package_dmg; package_dmg(Path('dist/PR.dmg'))"
+          hdiutil verify dist/PR.dmg
+      - name: Verify Windows app and updater
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($file in 'XJTUToolbox.exe', 'XJTUToolbox Updater.exe', '_internal/assets/version.txt') {
+            if ((Get-Item -LiteralPath "dist/XJTUToolbox/$file" -ErrorAction Stop).Length -eq 0) {
+              throw "Empty file $file"
+            }
+          }
+      - name: Smoke test frozen Linux app
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_OPENGL: software
+          XDG_CONFIG_HOME: ${{ runner.temp }}/config
+          XDG_DATA_HOME: ${{ runner.temp }}/data
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+          XDG_STATE_HOME: ${{ runner.temp }}/state
+        run: |
+          set -euo pipefail
+          mkdir -p "$XDG_DATA_HOME/XJTUToolbox"
+          printf '%s\n' '{"Settings":{"check_update_at_start_time":false}}' > "$XDG_DATA_HOME/XJTUToolbox/config.json"
+          status=0
+          timeout --signal=INT --kill-after=10s 15s dist/XJTUToolbox/XJTUToolbox || status=$?
+          test "$status" -eq 124

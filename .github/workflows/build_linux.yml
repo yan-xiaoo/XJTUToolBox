@@ -21,23 +21,6 @@ permissions:
 jobs:
   # ==========================================
   # 任务 1：构建 x86_64 架构的 Linux 包
-  # ===================name: Build & Release Linux
-  #
-  #on:
-  #  workflow_dispatch:
-  #  push:
-  #    tags:
-  #      - "v*.*.*"
-  #
-  ## ==========================================
-  ## 全局环境变量区：配置均在此处集中管理
-  ## ==========================================
-  #env:
-  #  PYTHONUTF8: 1
-  #  ICON_PATH: "assets/icons/main_icon.ico" # ★ 图标源文件路径
-  #
-  #permissions:
-  #  contents: write=======================
   build-linux-x86_64:
     runs-on: ubuntu-22.04
     steps:
@@ -107,9 +90,10 @@ jobs:
             dist/XJTUToolbox-linux-x86_64.AppImage
 
       - name: Upload & Release (x86_64)
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
+          prerelease: true
           files: dist/XJTUToolbox-linux-*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -202,9 +186,10 @@ jobs:
 
       # ★ 新增：为 arm64 补全 Release 上传步骤
       - name: Upload & Release (arm64)
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
+          prerelease: true
           files: dist/XJTUToolbox-linux-arm64*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

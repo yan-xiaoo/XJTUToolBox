@@ -3,7 +3,7 @@ name: PR Tests
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize]
+    types: [opened, reopened, synchronize, ready_for_review]
   push:
     branches: [main]
 
@@ -32,7 +32,7 @@ jobs:
           python-version: "3.13"
 
       - name: Validate test inventory and workflow contract
-        run: python -m unittest -v test.ci.test_pr_workflow
+        run: python -m unittest -v test.ci.test_pr_workflow test.ci.test_issue_links
 
       - name: Export validated test domains
         id: domains
@@ -40,6 +40,14 @@ jobs:
         run: |
           domains=$(python -m test.ci.check_test_contract --format domain-json)
           echo "domains=$domains" >> "$GITHUB_OUTPUT"
+
+  builds:
+    needs: test-contract
+    uses: ./.github/workflows/pr-builds.yml
+
+  review:
+    needs: test-contract
+    uses: ./.github/workflows/pr-review.yml
 
   test-shards:
     name: ${{ matrix.domain.name }} (${{ matrix.platform.id }}, Python ${{ matrix.platform.python-version }})
@@ -213,18 +221,24 @@ jobs:
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [test-contract, test-shards, linux-arm-shards, existing-bug-regressions]
+    needs: [test-contract, builds, review, test-shards, linux-arm-shards, existing-bug-regressions]
     runs-on: ubuntu-latest
     steps:
       - name: Check required job results
         env:
           CONTRACT: ${{ needs.test-contract.result }}
+          BUILDS: ${{ needs.builds.result }}
+          REVIEW: ${{ needs.review.result }}
           HOSTED_SHARDS: ${{ needs.test-shards.result }}
           ARM_SHARDS: ${{ needs.linux-arm-shards.result }}
           REGRESSIONS: ${{ needs.existing-bug-regressions.result }}
         run: |
-          if [[ "$CONTRACT" != "success" || "$HOSTED_SHARDS" != "success" || "$ARM_SHARDS" != "success" || "$REGRESSIONS" != "success" ]]; then
-            echo "::error::test-contract=$CONTRACT test-shards=$HOSTED_SHARDS linux-arm-shards=$ARM_SHARDS existing-bug-regressions=$REGRESSIONS"
-            exit 1
-          fi
+          failed=0
+          for job in CONTRACT BUILDS REVIEW HOSTED_SHARDS ARM_SHARDS REGRESSIONS; do
+            if [[ "${!job}" != "success" ]]; then
+              echo "::error::$job=${!job}"
+              failed=1
+            fi
+          done
+          if [[ "$failed" != 0 ]]; then exit 1; fi
           echo "All required tests passed."

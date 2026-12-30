@@ -1,13 +1,12 @@
 # 测试与 Pull Request 门禁
 
 每个 Pull Request 会先执行 `Test contract`，再把当前定义的测试域分发到各 hosted 平台和
-原生 Linux ARM64 runner，另外运行独立的 `Existing bug regressions`，最后汇总为
-`PR Tests / CI Gate`。合同、分片、回归或 Gate 处于等待、失败、取消或跳过状态时不得合并。
+原生 Linux ARM64 runner，同时运行 `Existing bug regressions`、五项桌面构建和代码检查。
+`PR Tests / CI Gate` 要求上述任务全部成功，失败、取消和跳过都会使 Gate 失败。
 
-PR 的 `opened` 和新提交的 `synchronize` 会自动触发测试；workflow 不提供
-`workflow_dispatch` 或 `reopened` 重测入口。PR 作者需要把修复或更新提交到同一 PR 分支并
-push，让 `synchronize` 触发新运行。GitHub 原生 rerun 权限由仓库管理员设置，不能由此 YAML
-扩大；工作流只有 `contents: read` 权限。
+面向 main 的 PR 在 `opened`、`reopened`、`synchronize` 和 `ready_for_review` 时执行，
+推送到 main 也会复验。PR Tests 只有 `contents: read` 权限，没有 `workflow_dispatch` 入口。
+只编辑正文会刷新独立的 Issue 提示。详见[三种 Actions 方案、检查范围和上线配置](./actions-proposals.md)。
 
 ## 本地测试
 
@@ -104,12 +103,11 @@ cookie、代理或其它凭据。本地通过只证明实际主机和解释器�
 `python -m test.ci.run_test_regressions` 重跑当前发现结果。`False` 或未声明表示不加入这次额外重跑；
 marker 必须是单一、直接的布尔字面量赋值，不能使用变量、条件或链式赋值。这些是对主域的有意重跑，
 不替代主域分片，也不影响“每个产品测试模块恰好属于一个主测试域”的定义，更不允许隐藏额外模块。
-新增回归目标只修改拥有该测试的文件，不需同步编辑 `shards.py`、workflow 或文档。合同、各平台 × 当前域定义的分片和
-回归检查都通过后，聚合 Gate 才会变绿。
+新增回归目标只修改拥有该测试的文件，不需同步编辑 `shards.py`、workflow 或文档。
 
 ## 多平台矩阵
 
-主测试域由各平台分别运行当前稳定域定义；加上 `Test contract`、
+主测试域由各平台分别运行当前稳定域定义，另有 `Test contract`、五项构建、一项审查、
 `Existing bug regressions` 和 `CI Gate`。域定义变化时，矩阵与 check 数会自动随之变化：
 
 | 平台 ID | runner/执行方式 | Python | 架构与目的 |
@@ -136,9 +134,9 @@ Python 3.12 环境，使用 Ubuntu 22.04 的 Qt 开发包编译 PyQt5 5.15.11，
 `pyqt5-frameless-window==0.7.5`、`darkdetect==0.8.0` 和 `xcffib==1.12.0`。
 Linux 发布工作流会在 Ubuntu 22.04 ARM64 上离屏启动 PyInstaller 产物，再制作各格式的安装包。
 
-构建、发布和定时任务继续由独立的 `.github/workflows/build_linux.yml`、`build_macos.yml`、
-`build_windows.yml`、`deploy.yml`、`empty_room.yml`、`upload.yml` 和 `update_aur.yml` 负责；
-PR 测试成功不能替代构建成功，也不能替代发布或定时任务的独立证据。
+PR 测试成功不能替代构建成功。工作流通过 `pr-builds.yml` 实际运行 `build.py`，并由 `pr-review.yml`
+执行代码和依赖检查。正式签名、分发以及定时任务仍由 `.github/workflows/build_linux.yml`、`build_macos.yml`、
+`build_windows.yml`、`deploy.yml`、`empty_room.yml`、`upload.yml` 和 `update_aur.yml` 独立负责。
 
 ## 合并门配置
 
@@ -147,7 +145,7 @@ PR 测试成功不能替代构建成功，也不能替代发布或定时任务�
 
 维护者合并前应确认：
 
-1. `Test contract`、各平台 × 当前域定义的分片、`Existing bug regressions` 和 `CI Gate` 均成功；
+1. `Test contract`、各平台 × 当前域定义的分片、回归、构建、代码检查和 `CI Gate` 均成功；
 2. 新 bug 有对应回归测试；
 3. PR 描述列出实际运行的命令和未覆盖环境；
 4. 平台特定改动已扩展矩阵或给出独立验证证据。
