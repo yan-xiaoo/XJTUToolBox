@@ -107,6 +107,7 @@ class TestLocalTestRunner(unittest.TestCase):
                 "unittest",
                 "-v",
                 "test.ci.test_pr_workflow",
+                "test.ci.test_issue_links",
             ),
             commands[0].argv,
         )
@@ -294,6 +295,8 @@ def matrix_contract_errors(workflow: str) -> list[str]:
     job_ids = tuple(re.findall(r"(?m)^  ([a-z0-9-]+):\s*$", jobs_section))
     expected_job_ids = (
         "test-contract",
+        "builds",
+        "review",
         "test-shards",
         "linux-arm-shards",
         "existing-bug-regressions",
@@ -1160,10 +1163,10 @@ class TestWorkflowContract(unittest.TestCase):
 
     def test_triggers_permissions_and_concurrency_are_bounded(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-        self.assertIn("types: [opened, synchronize]", workflow)
+        self.assertIn("types: [opened, reopened, synchronize, ready_for_review]", workflow)
         self.assertIn("push:\n    branches: [main]", workflow)
         self.assertNotIn("workflow_dispatch", workflow)
-        self.assertNotIn("reopened", workflow)
+        self.assertNotIn("edited", workflow)
         self.assertIn("permissions:\n  contents: read", workflow)
         self.assertIn("cancel-in-progress: true", workflow)
         self.assertNotIn("contents: write", workflow)
@@ -1433,7 +1436,7 @@ class TestWorkflowContract(unittest.TestCase):
             apt = write_sources(root)
             original = rewritten_text(apt)
             apt_get = root / "apt-get"
-            apt_get.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            apt_get.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
             apt_get.chmod(0o755)
             completed = subprocess.run(
                 ["bash", str(script_path), "libegl1"],
@@ -1456,16 +1459,17 @@ class TestWorkflowContract(unittest.TestCase):
             apt_get = root / "apt-get"
             apt_get.write_text(
                 textwrap.dedent(
-                    f"""\
-                    #!/bin/bash
-                    if [ ! -f {seen} ]; then
-                      cp {apt / "apt-mirrors.txt"} {seen}
+                    """\
+                    #!/usr/bin/env bash
+                    if [ ! -f "$APT_CONFIG_ROOT/seen-mirror" ]; then
+                      cp "$APT_CONFIG_ROOT/etc/apt/apt-mirrors.txt" "$APT_CONFIG_ROOT/seen-mirror"
                       exit 100
                     fi
                     exit 0
                     """
                 ),
                 encoding="utf-8",
+                newline="\n",
             )
             apt_get.chmod(0o755)
             completed = subprocess.run(
@@ -1503,22 +1507,46 @@ class TestWorkflowContract(unittest.TestCase):
         for module in regression_modules():
             self.assertNotIn(module, section)
 
+    def test_pr_builds_and_reviews_run_without_release_permissions(self) -> None:
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("test.ci.test_issue_links", job_section(workflow, "test-contract"))
+        for job in ("builds", "review"):
+            caller = job_section(workflow, job)
+            name = f"pr-{job}.yml"
+            self.assertIn("needs: test-contract", caller)
+            self.assertIn(f"uses: ./.github/workflows/{name}", caller)
+            definition = WORKFLOW_PATH.with_name(name).read_text(encoding="utf-8")
+            self.assertIn("workflow_call:", definition)
+            self.assertIn("contents: read", definition)
+            self.assertIn("persist-credentials: false", definition)
+            for forbidden in ("secrets", ": write", "action-gh-release", "gh release", "continue-on-error"):
+                self.assertNotIn(forbidden, caller + definition)
+        builds = WORKFLOW_PATH.with_name("pr-builds.yml").read_text(encoding="utf-8")
+        for target in ("windows-x64", "linux-x64", "linux-arm64", "macos-arm64", "macos-intel"):
+            self.assertIn(f"target: {target},", builds)
+        for check in ("python build.py", "codesign --verify --deep --strict", "hdiutil verify",
+                      "XJTUToolbox Updater.exe", "dist/XJTUToolbox/XJTUToolbox"):
+            self.assertIn(check, builds)
+        review = WORKFLOW_PATH.with_name("pr-review.yml").read_text(encoding="utf-8")
+        for check in ("uvx ruff@", "actionlint", "actions/dependency-review-action@", "fail-on-severity: high"):
+            self.assertIn(check, review)
+
     def test_gate_needs_every_required_job(self) -> None:
         section = job_section(
             WORKFLOW_PATH.read_text(encoding="utf-8"), "ci-gate"
         )
         self.assertIn("if: always()", section)
         self.assertIn(
-            "needs: [test-contract, test-shards, linux-arm-shards, existing-bug-regressions]",
+            "needs: [test-contract, builds, review, test-shards, linux-arm-shards, existing-bug-regressions]",
             section,
         )
-        for variable in ("CONTRACT", "HOSTED_SHARDS", "ARM_SHARDS", "REGRESSIONS"):
+        for variable in ("CONTRACT", "BUILDS", "REVIEW", "HOSTED_SHARDS", "ARM_SHARDS", "REGRESSIONS"):
             self.assertIn(variable, section)
 
     def test_gate_accepts_only_all_success(self) -> None:
         script = gate_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
         self.assertTrue(script)
-        variables = ("CONTRACT", "HOSTED_SHARDS", "ARM_SHARDS", "REGRESSIONS")
+        variables = ("CONTRACT", "BUILDS", "REVIEW", "HOSTED_SHARDS", "ARM_SHARDS", "REGRESSIONS")
         success_env = os.environ | {variable: "success" for variable in variables}
         result = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", script],

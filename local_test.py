@@ -39,7 +39,7 @@ def test_commands(python: str = sys.executable) -> tuple[TestCommand, ...]:
     commands = [
         TestCommand(
             "Test contract",
-            (python, "-m", "unittest", "-v", "test.ci.test_pr_workflow"),
+            (python, "-m", "unittest", "-v", "test.ci.test_pr_workflow", "test.ci.test_issue_links"),
         )
     ]
     commands.extend(
