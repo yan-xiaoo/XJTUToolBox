@@ -211,10 +211,14 @@ class FeatureNavigationTest(unittest.TestCase):
         self.window.switchTo(self.toolbox)
         QTest.qWait(350)
         category = self.nav.features["campus_card"].category
-        _, grid = self.toolbox.groups[False, category]
         for width in (1500, 900, 1200, 900):
             self.window.resize(width, 671)
-            QTest.qWait(60)
+            # 网格先换行，外层分组要等后续布局事件才会更新高度。
+            self._wait_until(
+                lambda: all(group.height() == group.sizeHint().height()
+                            for group, _ in self.toolbox.groups.values() if group.isVisible()),
+                f"窗口宽度 {width} 时工具箱分组高度未随网格更新",
+            )
             available = self.toolbox.viewport().width()
             self.assertLessEqual(self.toolbox.view.width(), available,
                                  "旧列数撑大内容最小宽度，阻止网格收缩")
