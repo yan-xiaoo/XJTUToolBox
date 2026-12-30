@@ -101,6 +101,11 @@ _UPDATER_EXCLUDES: tuple[str, ...] = (
     "Cython",
 )
 
+# PyInstaller 将 framework 可执行文件放在 binaries，将 Info.plist 和软链接放在 datas。
+# 两者必须一起过滤，否则 codesign --verify --deep 会遇到缺少可执行文件的 framework。
+_MACOS_DROP_QT_FRAMEWORKS = ("QtQuick", "QtQml", "QtQmlModels", "QtWebSockets")
+_MACOS_DROP_QT_PATHS = tuple(f"PyQt5/Qt5/lib/{name}.framework/" for name in _MACOS_DROP_QT_FRAMEWORKS)
+
 _COMMON_DROP_BINARY_SUBSTRINGS: tuple[str, ...] = (
     # qwebgl 平台插件会连带拉入 QtQuick/QtQml/QtWebSockets
     "PyQt5/Qt5/plugins/platforms/libqwebgl.",
@@ -113,10 +118,6 @@ _COMMON_DROP_BINARY_SUBSTRINGS: tuple[str, ...] = (
     "PyQt5/Qt5/bin/Qt5Qml.dll",
     "PyQt5/Qt5/bin/Qt5QmlModels.dll",
     "PyQt5/Qt5/bin/Qt5WebSockets.dll",
-    "PyQt5/Qt5/lib/QtQuick.framework/",
-    "PyQt5/Qt5/lib/QtQml.framework/",
-    "PyQt5/Qt5/lib/QtQmlModels.framework/",
-    "PyQt5/Qt5/lib/QtWebSockets.framework/",
     # 未使用的 Qt 图像格式插件（保留 qjpeg、qgif、qico、qsvg、qwebp，macOS 另保留 qicns）
     "PyQt5/Qt5/plugins/imageformats/libqtga.",
     "PyQt5/Qt5/plugins/imageformats/qtga.",
@@ -217,6 +218,8 @@ def app_excludes(platform_name: str) -> list[str]:
 def should_keep_binary(dest: str, platform_name: str) -> bool:
     """判断主程序 COLLECT 中的二进制条目是否应保留。"""
     path = _normalize_dest(dest)
+    if platform_name == "darwin" and path.startswith(_MACOS_DROP_QT_PATHS):
+        return False
     name = Path(path).name
     for token in _COMMON_DROP_BINARY_SUBSTRINGS:
         if token in path:
@@ -246,6 +249,9 @@ def should_keep_binary(dest: str, platform_name: str) -> bool:
 def should_keep_data(dest: str, platform_name: str) -> bool:
     """判断主程序 COLLECT 中的数据条目是否应保留。"""
     path = _normalize_dest(dest)
+    # 同时移除指向这些 framework 的顶层同名软链接。
+    if platform_name == "darwin" and (path in _MACOS_DROP_QT_FRAMEWORKS or path.startswith(_MACOS_DROP_QT_PATHS)):
+        return False
     name = Path(path).name
     for token in _COMMON_DROP_DATA_SUBSTRINGS:
         if token in path:
